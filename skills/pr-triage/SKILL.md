@@ -1,11 +1,11 @@
 ---
 name: pr-triage
 description: "Batch-review open PRs in parallel, triage into merge/fix/follow-up buckets, then execute each bucket with per-action human gates on every irreversible operation. Parallel reviews in worktrees compress wall-clock; sequential human-gated merges and diff-only fixes keep blast radius bounded."
-argument-hint: "[--prs <N,N,...>] [--limit <N>] [--repo <owner/repo>] [--auto-merge] [--skip-fix] [--prefilter | --no-prefilter] [--sort oldest|newest] [--release]"
+argument-hint: "[--prs <N,N,...>] [--limit <N>] [--repo <owner/repo>] [--auto-merge] [--skip-fix] [--prefilter | --no-prefilter] [--sort oldest|newest] [--no-aged-slot] [--release]"
 category: "Build & ship"
 when-to-use: "When 2+ PRs are open and you want to review, triage, merge, and fix them in a single session. Triggers on 'triage PRs', 'review open PRs', 'batch review', 'clear the PR queue'."
 skills: [review, fix-pr, contract]
-flags: [--auto-merge, --skip-fix, --prs, --limit, --repo, --prefilter, --no-prefilter, --sort, --release]
+flags: [--auto-merge, --skip-fix, --prs, --limit, --repo, --prefilter, --no-prefilter, --sort, --no-aged-slot, --release]
 max_tool_use_iterations: 100
 failure_modes:
   - RATE_LIMIT_429: "Dispatching 5+ review agents in one wave triggers Anthropic 429 rate limits. Mitigation: cap at 5 concurrent; larger batches run in waves of 5."
@@ -55,7 +55,8 @@ Parse these from `$ARGUMENTS`:
 | `--skip-fix` | off | Skip Wave 3 fix phase; just triage and merge |
 | `--prefilter` | on for public repos | Force the Wave 0.5 Jev pre-filter on, including for private repos |
 | `--no-prefilter` | off | Skip Wave 0.5; every PR gets a full review |
-| `--sort oldest\|newest` | newest | PR selection order when using all-open discovery. `newest` (default) triages recently opened PRs first; `oldest` clears the backlog |
+| `--sort oldest\|newest` | newest | PR selection order when using all-open discovery. `newest` (default) fetches the most recently opened PRs; `oldest` fetches the longest-open PRs and clears the backlog |
+| `--no-aged-slot` | off | Skip the Wave 0 aged slot. By default every all-open run also takes the longest-open PR that is more than 7 days old and is not waiting on a recorded blocker |
 | `--release` | off | After all merges complete, draft release notes from PRs merged this session and offer to create a GitHub release. The operator provides the tag at the approval gate; `--auto-merge` does not bypass this gate. |
 
 ## Execution
@@ -102,8 +103,47 @@ Parse these from `$ARGUMENTS`:
 4. Fetch open PRs:
    - If `--prs` provided: `gh pr view <N> --json number,title,headRefName,headRefOid,url,author,reviewDecision,statusCheckRollup,isDraft` for each.
    - Otherwise: `gh pr list --state open --limit <limit> --json number,title,headRefName,headRefOid,url,author,reviewDecision,statusCheckRollup,isDraft,createdAt`.
-     When `--sort oldest`, sort the fetched list by `createdAt` ascending before proceeding. Default order (newest first) needs no re-sort.
+     This returns the most recently opened PRs first. When `--sort oldest`, add
+     `--search "sort:created-asc"` to that command so the longest-open PRs are the
+     ones fetched. Sorting the default result afterwards is not enough: it only
+     reorders the newest `<limit>` PRs and never reaches the backlog.
    Record each PR's `headRefOid` as `fetched_sha` for later staleness checks.
+4a. **Aged slot (all-open discovery only).** Skip this step when `--prs`,
+    `--no-aged-slot` or `--sort oldest` was given (`--sort oldest` already starts
+    from the longest-open PRs). Step 4 fetches only the newest `<limit>` PRs, so
+    a PR that falls out of that window is never fetched again, even after the
+    fix a review asked for has been pushed to it. This step puts one such PR
+    back into every run.
+    1. Compute the cutoff, 7 days before today in UTC:
+       `date -u -v-7d +%Y-%m-%d 2>/dev/null || date -u -d '7 days ago' +%Y-%m-%d`
+       (the first form is BSD and macOS, the second GNU). Record the literal date
+       it prints, for example `2024-01-08`.
+    2. Fetch the longest-open candidates, substituting that literal date:
+       `gh pr list --state open --limit 10 --search "sort:created-asc draft:false created:<2024-01-08" --json number,title,headRefName,headRefOid,url,author,reviewDecision,statusCheckRollup,isDraft,createdAt,comments`
+    3. For each candidate, find its **marker**: the most recent comment whose
+       first line starts with `pr-triage:` once any leading `#` characters and
+       spaces are ignored (some runs post it as a heading). This skill writes
+       two kinds:
+       `pr-triage: <n> blocking findings @ <sha7>` in Wave 2B, and
+       `pr-triage: aged PR status @ <sha7> (next: agent)` or `(next: maintainer)`
+       after Wave 3. A candidate is **waiting**, and is passed over, only when
+       all three of these hold:
+       - the marker's `<sha7>` equals the first 7 characters of the candidate's
+         current `headRefOid` (nothing has been pushed since);
+       - the marker is the newest comment on the PR (nobody has replied since);
+       - the marker says `next: maintainer`, or it is less than 7 days old.
+
+       A candidate with no marker is not waiting.
+    4. Take the first candidate, oldest first, that is not waiting. If it is
+       already in the step 4 list, mark that entry **aged**. Otherwise append it,
+       record its `headRefOid` as `fetched_sha` like the others, and mark it
+       **aged**; the batch may then hold `<limit> + 1` PRs.
+    5. If the command in step 2 fails, or every candidate is waiting, continue
+       without an aged PR. Never stop the run because of this step.
+
+    At most one PR is marked aged per run. Report the outcome in the manifest
+    footer (step 6), and show `(aged)` after that PR's number in every table
+    this run prints.
 5. If 0 PRs found, report Done with "No open PRs to triage" and stop.
 6. Print the PR manifest table to the operator:
 
@@ -115,6 +155,8 @@ Parse these from `$ARGUMENTS`:
 | 101 | Fix auth timeout | dependabot | fix/auth | ✅ | APPROVED |
 | 102 | Add dark mode | griffin | feat/dark | ❌ | CHANGES_REQUESTED |
 | ... | ... | ... | ... | ... | ... |
+
+Aged slot: #<N> (open <D> days) / none eligible (<K> waiting) / skipped (<reason>)
 
 Proceeding to parallel review wave...
 ```
@@ -205,6 +247,8 @@ Full route:
    | **Full** | Everything else, including every PR whose item errored | `instruction-file`: forced Full regardless of `trivial` verdict | Unchanged: `skill review <pr-url>`, model `claude-opus-4-6` |
 
    If a PR matches both Light and Deferred, Deferred wins.
+   The PR marked **aged** in Wave 0 step 4a is routed as if it had been named in
+   `--prs`: it is never Deferred and it always takes the Full route.
    If a PR carries `override: instruction-file`, Full wins over Light (Deferred
    still wins over Full for draft or not-ready PRs not named in `--prs`).
 5. **Fail open.** If the Jev call errors, the server refuses the paths, or an
@@ -282,6 +326,7 @@ Present the triage table to the operator:
 - **Merge:** #101, #103 (sequential, CI-gated)
 - **Comment:** Post blocking findings to each BLOCKED PR before fix dispatch
 - **Fix:** #102, #104 (dispatch /fix-pr, push after test gate)
+- **Aged status:** if #102 (aged) is still unmerged when this run ends, post its blocker and next action as a PR comment
 - **Issue (advisory):** #101 has 2 low findings, #103 has 1 nit — track after merge
 
 Awaiting your approval to proceed. Reply with:
@@ -662,6 +707,12 @@ For each BLOCKED PR:
 - If 2+ blocked PRs: dispatch parallel `agent` calls, each calling `skill fix-pr <N>`.
   `/fix-pr` handles its own worktree creation internally, so no `isolation: "worktree"` is needed on the dispatch.
 - Max 3 concurrent fix agents (narrower than review wave — fixes are heavier).
+- The PR marked **aged**: its branch is at least a week behind a moving base, so
+  add this to its fix agent's instructions: if a conflict cannot be resolved
+  without choosing between what the PR intends and behaviour the base branch has
+  since changed or removed, publish nothing for that conflict, stop, and report
+  the decision that is needed. A wrong resolution can pass CI while silently
+  dropping one side's intent.
 - PRs moved here only because a sibling merge made them conflict: dispatch them
   after 2A has finished, once, so each is rebased onto the final base rather than
   once per sibling merge. Tell the fix agent: resolve code conflicts first, then,
@@ -764,6 +815,35 @@ If any fixes were pushed in Wave 2B AND `--skip-fix` is not set:
 2. If the re-review returns GREEN, inform operator and offer to merge.
 3. If still BLOCKED, report findings and stop — do not loop.
 
+**Aged PR status (every run that marked a PR aged, with or without Wave 3).**
+When the aged PR is still open and unmerged at this point, whatever the reason
+(still BLOCKED after re-review, the fix agent stopped, `--skip-fix`, or the
+operator excluded it), record where it stands on the PR itself. Without that
+record, a later run cannot tell a PR that is waiting on someone from one that
+was simply never picked up again.
+
+1. Re-fetch it: `gh pr view <N> --json state,headRefOid`. If it is now MERGED or
+   CLOSED, skip the rest.
+2. Decide the single next action and who owns it. The owner is `maintainer` when
+   the next action is a decision only a human can make (answer a question, or
+   split, supersede or close the PR). Otherwise the owner is `agent`.
+3. Write `<run-dir>/aged-<N>.md` with `write_file` or a quoted heredoc redirected
+   to the file. Its first line must be exactly
+   `pr-triage: aged PR status @ <sha7> (next: agent)` or
+   `pr-triage: aged PR status @ <sha7> (next: maintainer)`, where `<sha7>` is the
+   first 7 characters of the head just fetched. Below it, give the exact blocker
+   (the finding with its `file:line`, the failing check, or the unresolved
+   conflict) and the next action.
+4. Post it: `gh pr comment <N> --body-file <run-dir>/aged-<N>.md`. This is the
+   comment the operator approved as **Aged status** at the Wave 1.5 gate. If
+   that approval was not given, do not post; print the file's contents in the
+   terminal summary instead.
+
+The first line is the marker Wave 0 step 4a reads. A later run passes over this
+PR while it is waiting and takes the next longest-open one. This skill never
+closes, splits or supersedes an aged PR: those stay with the maintainer and are
+only ever named as a next action.
+
 ### Wave 4 — Release (conditional, `--release` only)
 
 If `--release` is set and at least one PR was merged in this session (Wave 2A or
@@ -854,6 +934,7 @@ Report Done with a structured summary:
 | Skipped | — | — |
 | Deferred (pre-filter) | #108 | Not reviewed |
 | Still blocked | #107 | Needs upstream API change |
+| Aged slot | #87 | merged / fixed + pushed / status posted (next: agent or maintainer) / none eligible / skipped |
 | Release | — | <tag> (<url>) / skipped / not requested |
 
 Notes:
