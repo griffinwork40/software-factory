@@ -27,10 +27,11 @@ afk plugin install griffinwork40/software-factory
 /tackle-issues 5 --sort oldest            # Clear the backlog, oldest issues first
 /tackle-issues 5 --screen                # Skip underspecified issues
 
-/pr-triage                               # Review and triage all open PRs (up to 10)
+/pr-triage                               # Review and triage open PRs: the newest 10, plus the oldest stalled one
 /pr-triage --prs 101,102,105             # Triage specific PRs
 /pr-triage --skip-fix                    # Triage and merge only
 /pr-triage --sort oldest                 # Oldest PRs first
+/pr-triage --no-aged-slot                # Newest PRs only; do not add the oldest stalled PR
 /pr-triage --release                     # Triage, merge, then draft a GitHub release
 
 /land 101                                # Review, fix, re-review, merge, file follow-ups
