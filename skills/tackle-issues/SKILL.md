@@ -1,10 +1,10 @@
 ---
 name: tackle-issues
 description: "Tackle N open GitHub issues in parallel using worktree-isolated subagents, producing one PR per issue. Lightweight wrapper — PRs are proposals, not mutations; the safety net is /pr-triage on the next pass."
-argument-hint: "<N> [--label <label>] [--skip <glob>] [--issues <N,N,...>] [--repo <owner/repo>] [--draft] [--sort oldest|newest] [--screen]"
+argument-hint: "<N> [--label <label>] [--skip <glob>] [--issues <N,N,...>] [--repo <owner/repo>] [--draft] [--sort oldest|newest] [--screen] [--max-open-prs <cap>]"
 category: "Build & ship"
 when-to-use: "When you have open issues to burn down in parallel. Triggers on 'tackle issues', 'work on open issues', 'burn down issues', 'make PRs for issues'."
-flags: [--label, --skip, --issues, --repo, --draft, --sort, --screen]
+flags: [--label, --skip, --issues, --repo, --draft, --sort, --screen, --max-open-prs]
 max_tool_use_iterations: 100
 failure_modes:
   - STALE_BASE: "Subagent worktree HEAD is not a descendant of the fetched origin HEAD (or the SHA is unresolvable). Mitigation: subagent step 1 runs git merge-base --is-ancestor and reports STALE-BASE on any non-zero exit."
@@ -31,6 +31,9 @@ Parse from the input:
 | `--draft` | off | Create draft PRs instead of ready-for-review |
 | `--sort oldest\|newest` | newest | Issue selection order. `newest` (default) tackles recently opened issues first; `oldest` clears the backlog |
 | `--screen` | off | Reject issues whose body is too thin to produce a good PR. Screened issues appear in the Skipped table. |
+| `--max-open-prs <cap>` | off | Open-PR cap. When passed with a positive number, Step 1 counts open PRs in the target repo first, stops if the count is at or above `<cap>`, and otherwise tackles at most `<cap>` minus that count. Absent or `0`: no count and no cap |
+
+Without `--max-open-prs`, this skill behaves exactly as it did before that flag existed.
 
 ## Execution
 
@@ -46,6 +49,15 @@ On success, this returns the `owner/repo` of the cwd checkout. Compare it withou
 > **Blocked:** `--repo <value>` does not match the cwd checkout (`<cwd-repo>`). Run this command from a checkout of `<value>`.
 
 Do not run `git fetch`, discover issues, or dispatch any subagents until this check passes.
+
+**Open-PR cap (`--max-open-prs` with a positive number only).** Skip this paragraph when the flag is absent or `0`. Count open PRs in the target repo, adding `--repo <value>` when `--repo` was given:
+```bash
+gh pr list --state open --limit 5000 --json number --jq length
+```
+If the command exits with a nonzero status, stop with **Blocked:** unable to count open PRs. If the count is at or above `<cap>`, stop without discovering issues or dispatching anything, and report:
+> **Stopped:** <count> PRs are open in `<repo>`, at or above `--max-open-prs <cap>`. Run `/pr-triage` first to clear the queue.
+
+Otherwise the headroom is `<cap>` minus the count. If the requested issue count (the positional `<N>`, or the number of `--issues`) is larger than the headroom, tackle only the first headroom-many issues that pass the selection below, and keep the requested count when building the discovery `--limit`.
 
 Run `git fetch origin` once. Record:
 - `<default-branch>` via `gh repo view --json defaultBranchRef -q .defaultBranchRef.name`
@@ -108,6 +120,9 @@ Show the operator what's about to happen:
 
 Dispatching <N> parallel subagents in worktrees...
 ```
+
+When the open-PR cap reduced the count, add this line above `Dispatching`:
+`Open-PR cap: <count> open, --max-open-prs <cap>; tackling <headroom> of <requested> requested.`
 
 If any candidates were skipped during selection, append a "Skipped at selection" table:
 
