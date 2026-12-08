@@ -1,25 +1,27 @@
 ---
 name: pr-triage
 description: "Batch-review open PRs in parallel, triage into merge/fix/follow-up buckets, then execute each bucket with per-action human gates on every irreversible operation. Parallel reviews in worktrees compress wall-clock; sequential human-gated merges and diff-only fixes keep blast radius bounded."
-argument-hint: "[--prs <N,N,...>] [--limit <N>] [--repo <owner/repo>] [--auto-merge] [--skip-fix] [--prefilter | --no-prefilter] [--sort oldest|newest] [--release]"
+argument-hint: "[--prs <N,N,...>] [--limit <N>] [--repo <owner/repo>] [--auto-merge] [--skip-fix] [--prefilter | --no-prefilter] [--sort oldest|newest] [--no-aged-slot] [--release] [--unattended] [--max-lines <N>] [--guard-paths <glob,glob,...>]"
 category: "Build & ship"
 when-to-use: "When 2+ PRs are open and you want to review, triage, merge, and fix them in a single session. Triggers on 'triage PRs', 'review open PRs', 'batch review', 'clear the PR queue'."
 skills: [review, fix-pr, contract]
-flags: [--auto-merge, --skip-fix, --prs, --limit, --repo, --prefilter, --no-prefilter, --sort, --release]
+flags: [--auto-merge, --skip-fix, --prs, --limit, --repo, --prefilter, --no-prefilter, --sort, --no-aged-slot, --release, --unattended, --max-lines, --guard-paths]
 max_tool_use_iterations: 100
 failure_modes:
   - RATE_LIMIT_429: "Dispatching 5+ review agents in one wave triggers Anthropic 429 rate limits. Mitigation: cap at 5 concurrent; larger batches run in waves of 5."
   - JEV_PREFILTER_UNAVAILABLE: "Jev MCP server unreachable, API key missing, or server refuses diff paths. Mitigation: fail open; every PR goes to the Full review route."
+  - UNATTENDED_JUDGMENT_CREEP: "An unattended run lands a PR because a model judged it safe. Mitigation: under --unattended, eligibility is decided in Wave 0 by command output matched against fixed tables (Unattended mode); a PR that fails any rule, or whose rule cannot be decided, is SKIP needs-human and is never reviewed or merged."
+  - UNATTENDED_SILENT_PROMPT: "An unattended run reaches a step that would prompt and either hangs or guesses. Mitigation: under --unattended ask_question is never called; every prompt, and every merge loop stop that --auto-merge does not bypass, becomes SKIP needs-human with a specific reason in the terminal summary."
   - MERGE_CONFLICT_AFTER_SIBLING: "Merging one GREEN PR makes a later sibling conflict with the updated base. Mitigation: conflict-minimizing merge order via merge-tree simulation; conflicting PRs move to BLOCKED for a fix-pr dispatch."
   - FIX_AGENT_STALE_COMMENT: "/fix-pr harvests PR comments, but a stale comment from an earlier round may not reflect current state. Mitigation: pr-triage posts blocking findings with the reviewed SHA before dispatching /fix-pr; /fix-pr probes re-verify each finding on HEAD."
   - REVIEW_FINDINGS_INVISIBLE_TO_FIX: "/review is read-only and never posts, so its findings exist only in the coordinator's context, while /fix-pr builds its fix spec from GitHub stores. Mitigation: Wave 2B posts the blocking set as a PR comment (gh pr comment --body-file) before dispatching /fix-pr, which /fix-pr's Phase 1 source 3 (issue-level comments) already harvests."
   - GH_AUTH_MISSING: "gh CLI is not authenticated. Mitigation: fail closed in Wave 0 before any work begins."
   - SCRATCH_DIR_COLLISION: "Two concurrent pr-triage sessions share scratch paths and corrupt each other's state. Mitigation: per-run scratch directory with timestamp and random suffix."
   - UNREVIEWED_HEAD_MERGE: "PR head moves after review but before merge, landing unreviewed commits. Mitigation: --match-head-commit on every merge; GitHub refuses if the head moved."
-  - STALE_CI: "A PR's last green CI run was performed against a base commit that predates the current tip of origin/<base>. The check passed on a tree that no longer exists, so it cannot guarantee the PR is clean on the real base. Mitigation: Wave 2A step 1b sub-step 2a checks git merge-base --is-ancestor origin/<base> refs/pr-sim/<N> for every GREEN PR; if the branch does not contain the current base and no ratchet/baseline path was matched, the PR moves to SKIP with instructions to update the branch and re-run CI. When a ratchet/baseline path was matched the existing branch-update path (sub-steps 3-5) handles the refresh."
   - DUPLICATE_ADVISORY_ISSUES: "Wave 2C creates advisory issues that duplicate existing open issues. Mitigation: session-unique tag in title; exact title-prefix match search; recent-issue search (last hour) before creating; comment on existing issue instead, or skip creation."
   - CONCURRENT_RUN_MERGE_RACE: "Two parallel pr-triage runs on the same repo can both pass the pre-merge state check before either completes gh pr merge. Mitigation: Wave 0 warns when a sibling pr-triage session is detected via list_sessions; --match-head-commit is the last-resort hard guard (GitHub rejects the second merge if the head moved). The TOCTOU window between the final state check and the merge call is accepted as irreducible without repo-side locking."
   - CONCURRENT_RUN_ISSUE_DEDUP_RACE: "Two parallel runs can both search for an existing issue, find nothing, and both create the same follow-up issue. Mitigation: session-unique tag in the issue title makes each run's issues distinct; recent-issue search (last hour) before filing catches a sibling's just-created issue."
+  - STALE_CI_ON_OLD_BASE: "A PR's last green CI run was measured against an older base tip; merging can silently break the base branch even though all checks appear green. Mitigation: Wave 2A step 1c compares git merge-base of the PR head against origin/<base> and refuses to merge (or triggers a branch update under --auto-merge) when the CI base lags behind the current tip."
 ---
 
 # PR Triage — decision-support orchestrator
@@ -32,12 +34,24 @@ on every irreversible operation.
 
 1. **No irreversible external write without human confirmation.** Merges, pushes,
    issue creation, and GH comment posting each require explicit operator approval.
-   The only exception: `--auto-merge` flag opts into batch-merge of green PRs
-   (still sequential with CI check between each).
+   There are exactly two exceptions. First, `--auto-merge` opts into batch-merge
+   of green PRs (still sequential with CI check between each). Second,
+   `--unattended` opts into exactly these public writes, with no operator
+   approval, and nothing else:
+
+   | Write | Condition |
+   |-------|-----------|
+   | The merge | Full route PR that passes every rule in **Unattended eligibility**, through the same sequential, CI-gated merge loop |
+   | A branch update | Wave 2A step 1b sub-step 4, only when the new head passes its two-parent and tree verification |
+   | A follow-up issue | One per merged PR that has a finding at severity low or above (Wave 2C) |
+
+   An unattended run edits no PR body, rewrites no merge message, posts no
+   comment, dispatches no fix and creates no release.
 2. **Reviews are read-only.** `/review` never posts to GitHub. This skill owns
    the decision of what to post and when.
 3. **Fix agents push directly.** Dispatch `/fix-pr` (no `--no-push`) so fixes
    are pushed to the PR branch immediately after passing the test gate.
+   This does not apply under `--unattended`, which dispatches no fix agent.
 4. **Sequential merges only.** Never merge two PRs in parallel. After each merge,
    verify CI / build before proceeding to the next.
 5. **Rate-limit awareness.** Cap concurrent review dispatches at 5. For >5 PRs,
@@ -56,8 +70,182 @@ Parse these from `$ARGUMENTS`:
 | `--skip-fix` | off | Skip Wave 3 fix phase; just triage and merge |
 | `--prefilter` | on for public repos | Force the Wave 0.5 Jev pre-filter on, including for private repos |
 | `--no-prefilter` | off | Skip Wave 0.5; every PR gets a full review |
-| `--sort oldest\|newest` | newest | PR selection order when using all-open discovery. `newest` (default) triages recently opened PRs first; `oldest` clears the backlog |
+| `--sort oldest\|newest` | newest | PR selection order when using all-open discovery. `newest` (default) fetches the most recently opened PRs; `oldest` fetches the longest-open PRs and clears the backlog |
+| `--no-aged-slot` | off | Skip the Wave 0 aged slot. By default every all-open run also takes the longest-open PR that is more than 7 days old and is not waiting on a recorded blocker |
 | `--release` | off | After all merges complete, draft release notes from PRs merged this session and offer to create a GitHub release. The operator provides the tag at the approval gate; `--auto-merge` does not bypass this gate. |
+| `--unattended` | off | Run with no operator. Lands only PRs that pass **Unattended eligibility**, never calls `ask_question`, and turns anything that would prompt into SKIP `needs-human: <reason>`. See **Unattended mode** |
+| `--max-lines N` | 300 | `--unattended` only: eligibility size limit, additions plus deletions |
+| `--guard-paths <glob,glob,...>` | (none) | `--unattended` only: extra repo-specific globs added to the guarded-path table |
+
+Without `--unattended`, this skill behaves exactly as it did before that flag
+existed: it never merges without the existing human gates (or the existing
+`--auto-merge` opt-in). `--max-lines` and `--guard-paths` only tune
+`--unattended`, and preflight refuses them without it.
+
+## Unattended mode
+
+Applies only when `--unattended` is passed. It changes the waves as follows;
+every wave not named here runs unchanged.
+
+| Wave | Under `--unattended` |
+|------|----------------------|
+| 0 | Step 1a refuses `--unattended` together with `--release` and validates `--guard-paths`. Step 2 stops unless the cwd repository is the target repository. Step 2a stops when another pr-triage session is detected. Step 4b computes eligibility for every fetched PR, including the aged one. Ineligible PRs go straight to SKIP `needs-human: <rule that failed>` and are never reviewed |
+| 0.5 | Skipped entirely, even with `--prefilter`. Print `Pre-filter: off (--unattended)`. No PR is ever on the Light or Deferred route |
+| 1 | Review only eligible PRs, all on the Full route |
+| 1.5 | Print the triage table without the approval prompt, do not wait, on any surface, and continue to 2A with eligible GREEN PRs only. Every SKIP reason from this wave (merged or closed, head moved, review failed) is written as `needs-human: <reason>` |
+| 2A | Behaves as under `--auto-merge` for Full route PRs, except that every PR passes the step 1b sub-step 5 head CI poll before step 2 (rule 6), every PR passes the **Pre-merge re-check** immediately before the step 3 merge command (rule 7), and a PR that would need any step 1a rewrite or `gh pr edit` becomes SKIP `needs-human: closing keyword needs a rewrite`. Every stop, gate or prompt that remains (head moved, base red, pending or unreadable, no CI reported after a merge, a conflict of any kind, a failed read, a failed merge, and any other) becomes SKIP `needs-human: <reason>` for that PR. When the loop itself stops, every PR not yet attempted becomes SKIP `needs-human: merge loop stopped: <reason>`. Lockfile conflicts get no `/fix-pr` dispatch |
+| 2B | No comment is posted and no `/fix-pr` is dispatched. BLOCKED PRs are only reported, each with its top blocking finding |
+| 2C | No batch approval. For each merged PR with at least one non-blocking finding at severity low or above, file one issue holding its non-blocking findings, after the same two dedup searches. On a dedup match, post nothing and note `existing #<n>` in the summary. Advisory-only and nit-only findings are listed in the summary and not filed |
+| 3, 4 | Do not run. No aged status comment is posted |
+
+### Unattended eligibility
+
+Every rule must hold. Each is decided by a command's output and a table, never
+by model judgment. A command that fails, or a rule that cannot be decided,
+means not eligible.
+
+| # | Rule | Decided by |
+|---|------|------------|
+| 1 | Not a draft and not from a fork | `isDraft` and `isCrossRepository` both exactly `false` |
+| 2 | Size | `additions + deletions` is a non-negative integer at or under `--max-lines` |
+| 3 | No guarded path | No changed path matches the guarded-path table below or a `--guard-paths` glob |
+| 4 | CI means something for this diff | `evidence.awk` prints exactly one line, and it is `test`, `docs` or `comments`. Any other output, including empty or multi-line output, means not eligible |
+| 5 | Review | Full route review returns `Decision: MERGE` (Wave 1.5 GREEN) |
+| 6 | Head CI | Every PR, whatever paths it touches, passes the Wave 2A step 1b sub-step 5 poll on `fetched_sha` before step 2: a nonempty list containing only `pass` or `skipping`, with `headRefOid` re-read and unchanged. Every other outcome is the one that poll's table defines, written as SKIP `needs-human: <reason>`. The base branch checks of Wave 2A also apply, unchanged |
+| 7 | Unchanged at merge | The **Pre-merge re-check** below passes immediately before the Wave 2A step 3 merge command |
+
+**Pre-merge re-check (rule 7).** Rules 1 to 4 are decided in Wave 0 step 4b,
+but the commit that is merged can differ from the one checked there: the base
+can be retargeted, the PR can be turned into a draft, or Wave 2A step 1b
+sub-step 4 can update the branch. Under `--unattended`, immediately before the
+Wave 2A step 3 merge command for a PR, and after every other Wave 2A step for
+that PR, run:
+
+```bash
+gh pr view <N> --repo <repo> --json headRefOid,baseRefName --jq '"\(.headRefOid) \(.baseRefName)"'
+```
+
+Then run every command in Wave 0 step 4b again for that PR, in the same order,
+which fetches the file list and the diff afresh and overwrites
+`files-<N>.txt` and `diff-<N>.patch`. `fetched_sha` is its value at this
+point: after a step 1b branch update it is the new head, so the re-check covers
+the commit the run itself created.
+
+| Output | Result |
+|--------|--------|
+| Any command exits nonzero, except `grep` exit 1 | SKIP `needs-human: changed since eligibility check (<command> failed)` |
+| The `gh pr view` output is not exactly one line holding two fields | SKIP `needs-human: changed since eligibility check (head or base unreadable)` |
+| First field differs from `fetched_sha` | SKIP `needs-human: changed since eligibility check (head <old_sha7> → <new_sha7>)` |
+| Second field differs from `eligible_base` recorded in Wave 0 step 4b | SKIP `needs-human: changed since eligibility check (base <old> → <new>)` |
+| The step 4b commands give any result other than eligible | SKIP `needs-human: changed since eligibility check (<step 4b reason>)` |
+| The step 4b commands give eligible with a different evidence word | SKIP `needs-human: changed since eligibility check (evidence <old> → <new>)` |
+| Head and base unchanged and step 4b gives eligible with the same evidence word | Run the merge command |
+
+A SKIP here means the merge command is not run for that PR; continue with the
+next PR. Wave 2A step 3 runs this check by reference; it is not repeated
+anywhere else.
+
+**Guarded-path table.** Matched case insensitively against each full path.
+It includes every instruction-file rule from Wave 0.5 step 3.
+
+| Rule | Examples |
+|------|----------|
+| Instruction files: `SKILL.md`, `AFK.md`, `CLAUDE.md`, `AGENTS.md`, segments `skills`, `agents`, `commands`, `hooks`, `prompts`, `.claude`, and `plugin.json` at root or in `.claude-plugin` | `skills/x/SKILL.md`, `src/cli/commands/run.ts` |
+| CI configuration at any depth: a `.github` or `.circleci` directory, `.gitlab-ci.yml`, `azure-pipelines.yml`, `Jenkinsfile` | `.github/workflows/ci.yml`, `packages/x/.github/workflows/a.yml`, `ci/Jenkinsfile` |
+| Release, publish and deploy scripts: any file whose name contains `release`, `publish` or `deploy`, at any depth | `scripts/release.mjs`, `scripts/nested/release.sh`, `release.config.js` |
+| Package manifests and lockfiles | `package.json`, `pnpm-lock.yaml`, `Cargo.toml`, `go.sum`, `pyproject.toml`, `requirements.txt`, `Gemfile`, `pom.xml`, `*.lock` |
+| Sensitive segments: `auth`, `oauth`, `secret(s)`, `credential(s)`, `permission(s)`, `sandbox`, `security`, as a path segment or a `.`, `_` or `-` delimited part of one | `src/auth/x.ts`, `lib/oauth-client.go`, `config/secrets.yml` |
+
+Write it to `<run-dir>/guard.ere` with a quoted heredoc, one extended regex per
+line:
+
+```bash
+cat > <run-dir>/guard.ere <<'EOF'
+(^|/)skill\.md$
+(^|/)(afk|claude|agents)\.md$
+(^|/)(skills|agents|commands|hooks|prompts|\.claude)/
+(^|/)\.claude-plugin/plugin\.json$
+^plugin\.json$
+^\.github/
+(^|/)\.github/
+(^|/)(\.circleci/|\.gitlab-ci\.yml$|azure-pipelines\.yml$|jenkinsfile$)
+(^|/)(scripts?|bin|tools|ci)/[^/]*(release|publish|deploy)
+(^|/)[^/]*(release|publish|deploy)[^/]*$
+(^|/)(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-(lock|workspace)\.yaml|bun\.lockb?|cargo\.toml|go\.(mod|sum|work)|pyproject\.toml|setup\.(py|cfg)|requirements[^/]*\.txt|pipfile|gemfile|[^/]*\.gemspec|composer\.json|pom\.xml|(build|settings)\.gradle(\.kts)?|[^/]*\.csproj|package\.(swift|resolved)|podfile|mix\.exs|pubspec\.yaml|\.npmrc|[^/]*\.lock)$
+(^|[/._-])(auth|authn|authz|authentication|authorization|oauth|secrets?|credentials?|permissions?|sandbox(es)?|security)([/._-]|$)
+EOF
+```
+
+For `--guard-paths`, split the value on commas and trim each element (Wave 0
+step 1a has already refused bad input), then append each glob as a regex
+anchored to the full path (`**/` any directories, `**` anything, `*` and `?`
+within one segment):
+
+```bash
+for g in <glob> <glob>; do
+  printf '%s\n' "$g" | sed -e 's#[.+()^$|{}]#\\&#g' -e 's#?#[^/]#g' -e 's#\*\*/#@D@#g' -e 's#\*\*#@A@#g' -e 's#\*#[^/]*#g' -e 's#@D@#(.*/)?#g' -e 's#@A@#.*#g' -e 's#^#^#' -e 's#$#$#'
+done >> <run-dir>/guard.ere
+```
+
+**Evidence rule (rule 4).** Write this to `<run-dir>/evidence.awk` with a
+quoted heredoc. It prints `test` when any changed file is a test source file,
+`docs` when every changed file is documentation, `comments` when every added
+and removed line in the other files is blank or a whole-line comment in a file
+type it knows, and `none` otherwise. A test source file matches the test-file
+path patterns and has a source extension from the `slash`, `hash` or `dash`
+lists below, so fixtures, snapshots, YAML, JSON and documentation under a tests
+directory never count as test files. A comment line that holds a tool
+directive (type checker, linter, coverage, formatter, bundler, build tag or
+encoding marker, matched case insensitively) or a Rust `///` or `//!` doc
+comment counts as code. A single-line block comment counts as a comment only
+when the first `*/` after its opening `/*` ends the line. Unknown file types,
+configuration formats (YAML, TOML), binary files, shebang lines and block
+comment continuation lines are not decidable, so they give `none`. Known
+limitation: a line inside a multi-line string or JSX text that begins with a
+comment marker is misread as a comment, and the Full review is the backstop.
+
+```awk
+function flush() {
+  if (path == "") return
+  files++
+  if (lp ~ /\.(md|mdx|markdown|rst|adoc)$/ || lp ~ /(^|\/)(license|licence|copying|notice|authors)(\.txt)?$/) { docs++; return }
+  if (style != "" && (path ~ /(^|\/)(test|tests|__tests__|spec|specs)\// || path ~ /[._-](test|spec)\.[A-Za-z0-9]+$/ || path ~ /(^|\/)test_[^\/]*\.py$/ || path ~ /[a-z0-9]Tests?\.(java|kt|cs|swift|scala)$/)) tests++
+  if (binary || changed == 0 || style == "" || code > 0) other++
+}
+function directive(s) {
+  s = tolower(s)
+  return s ~ /@ts-|eslint|tslint|jshint|jslint|istanbul|c8 ignore|v8 ignore|prettier-ignore|biome-ignore|deno-|webpack|turbopack|@vite|@jsx|@flow|@jest-|@vitest-|sourcemappingurl|<reference|go:|\+build|nolint|noqa|nosec|type:|pragma|pylint|mypy|pyright|ruff|fmt:|isort:|rubocop|frozen_string_literal|:nocov:|shellcheck|clippy|rustfmt|swiftlint|ktlint|phpcs|phpstan|psalm|@suppress|@generated|coding[:=]|encoding:|-\*-|vim:/
+}
+/^diff --git / {
+  flush(); path = $0; sub(/^.* b\//, "", path); lp = tolower(path)
+  binary = 0; changed = 0; code = 0; inhunk = 0; style = ""
+  if (lp ~ /\.(c|h|cc|cpp|cxx|hpp|cs|go|java|js|jsx|mjs|cjs|ts|tsx|mts|cts|kt|kts|rs|scala|swift|dart|php)$/) style = "slash"
+  else if (lp ~ /\.(py|rb|sh|bash|zsh|r|pl|ex|exs|tf)$/) style = "hash"
+  else if (lp ~ /\.(sql|lua|hs)$/) style = "dash"
+  next
+}
+/^Binary files / { binary = 1; next }
+/^@@/ { inhunk = 1; next }
+inhunk && /^[-+]/ {
+  changed++; line = substr($0, 2); sub(/^[ \t]+/, "", line); sub(/[ \t\r]+$/, "", line)
+  if (line == "") next
+  if (directive(line)) { code++; next }
+  if (style == "slash" && line ~ /^\/\/[\/!]/) { code++; next }
+  if (style == "slash" && line ~ /^\/\//) next
+  if (style == "slash" && line ~ /^\/\*/) { rest = substr(line, 3); i = index(rest, "*/"); if (i > 0 && i == length(rest) - 1) next }
+  if (style == "hash" && line ~ /^#/ && line !~ /^#!/) next
+  if (style == "dash" && line ~ /^--/) next
+  code++
+}
+END {
+  flush()
+  if (files == 0) print "none"
+  else if (tests > 0) print "test"
+  else if (docs == files) print "docs"
+  else if (other == 0) print "comments"
+  else print "none"
+}
+```
 
 ## Execution
 
@@ -69,7 +257,20 @@ Parse these from `$ARGUMENTS`:
    Verify `git` version is 2.38 or later (`git --version`); versions before 2.38
    lack `merge-tree --write-tree` used in Wave 2A merge-order simulation.
    **Fail closed** if not met.
+1a. **Flag check.** Stop before any fetch, naming the conflicting flags, if
+    `--unattended` is combined with `--release`, or if `--max-lines` or
+    `--guard-paths` is passed without `--unattended`. Under `--unattended`,
+    also stop if `--guard-paths` is passed and, after splitting on commas and
+    trimming each element, the value is empty, any element is empty, or any
+    glob contains whitespace or the character `@` (the glob conversion uses
+    `@D@` and `@A@` as placeholders). Otherwise this step does nothing.
 2. Determine target repo from `--repo` flag or `gh repo view --json nameWithOwner`.
+   Under `--unattended`, always run
+   `gh repo view --json nameWithOwner -q .nameWithOwner` in the cwd, because
+   the Wave 2A merge, branch update and checks commands act on the cwd
+   repository. Stop before any fetch, in one line, if that command exits
+   nonzero or prints nothing, or if `--repo` was passed and differs from its
+   output when compared case insensitively.
 2a. **Concurrent-run detection (warn-only).** Call `list_sessions` and scan the
     results for any other live session whose prompt or skill invocation references
     the skill name `pr-triage`. A session matches if its text contains the literal
@@ -90,6 +291,9 @@ Parse these from `$ARGUMENTS`:
 
     Then call the `bash` tool with `sleep 10` to pause before continuing.
     This is advisory — do not hard-gate on it.
+    Under `--unattended`, do not print the warning and do not sleep: when such
+    a session is found, stop before reviewing or merging anything and report
+    in one line `pr-triage --unattended <repo>: stopped, another pr-triage session is running (<id>)`.
     False positives are possible (e.g. a session that already finished but
     appears live); the warning is advisory, not a hard gate. If `list_sessions`
     is not available in the current tool surface, skip this step silently.
@@ -103,8 +307,76 @@ Parse these from `$ARGUMENTS`:
 4. Fetch open PRs:
    - If `--prs` provided: `gh pr view <N> --json number,title,headRefName,headRefOid,url,author,reviewDecision,statusCheckRollup,isDraft` for each.
    - Otherwise: `gh pr list --state open --limit <limit> --json number,title,headRefName,headRefOid,url,author,reviewDecision,statusCheckRollup,isDraft,createdAt`.
-     When `--sort oldest`, sort the fetched list by `createdAt` ascending before proceeding. Default order (newest first) needs no re-sort.
+     This returns the most recently opened PRs first. When `--sort oldest`, add
+     `--search "sort:created-asc"` to that command so the longest-open PRs are the
+     ones fetched. Sorting the default result afterwards is not enough: it only
+     reorders the newest `<limit>` PRs and never reaches the backlog.
    Record each PR's `headRefOid` as `fetched_sha` for later staleness checks.
+4a. **Aged slot (all-open discovery only).** Skip this step when `--prs`,
+    `--no-aged-slot` or `--sort oldest` was given (`--sort oldest` already starts
+    from the longest-open PRs). Step 4 fetches only the newest `<limit>` PRs, so
+    a PR that falls out of that window is never fetched again, even after the
+    fix a review asked for has been pushed to it. This step puts one such PR
+    back into every run.
+    1. Compute the cutoff, 7 days before today in UTC:
+       `date -u -v-7d +%Y-%m-%d 2>/dev/null || date -u -d '7 days ago' +%Y-%m-%d`
+       (the first form is BSD and macOS, the second GNU). Record the literal date
+       it prints, for example `2024-01-08`.
+    2. Fetch the longest-open candidates, substituting that literal date:
+       `gh pr list --state open --limit 10 --search "sort:created-asc draft:false created:<2024-01-08" --json number,title,headRefName,headRefOid,url,author,reviewDecision,statusCheckRollup,isDraft,createdAt,comments`
+    3. For each candidate, find its **marker**: the most recent comment whose
+       first line starts with `pr-triage:` once any leading `#` characters and
+       spaces are ignored (some runs post it as a heading). This skill writes
+       two kinds:
+       `pr-triage: <n> blocking findings @ <sha7>` in Wave 2B, and
+       `pr-triage: aged PR status @ <sha7> (next: agent)` or `(next: maintainer)`
+       after Wave 3. A candidate is **waiting**, and is passed over, only when
+       all three of these hold:
+       - the marker's `<sha7>` equals the first 7 characters of the candidate's
+         current `headRefOid` (nothing has been pushed since);
+       - the marker is the newest comment on the PR (nobody has replied since);
+       - the marker says `next: maintainer`, or it is less than 7 days old.
+
+       A candidate with no marker is not waiting.
+    4. Take the first candidate, oldest first, that is not waiting. If it is
+       already in the step 4 list, mark that entry **aged**. Otherwise append it,
+       record its `headRefOid` as `fetched_sha` like the others, and mark it
+       **aged**; the batch may then hold `<limit> + 1` PRs.
+    5. If the command in step 2 fails, or every candidate is waiting, continue
+       without an aged PR. Never stop the run because of this step.
+
+    At most one PR is marked aged per run. Report the outcome in the manifest
+    footer (step 6), and show `(aged)` after that PR's number in every table
+    this run prints.
+4b. **Unattended eligibility (`--unattended` only).** For each PR, run these
+    in order and stop at the first rule that fails (see **Unattended mode**):
+
+    ```bash
+    gh pr view <N> --repo <repo> --json isDraft,isCrossRepository,additions,deletions --jq '"\(.isDraft) \(.isCrossRepository) \(.additions + .deletions)"'
+    gh pr diff <N> --repo <repo> --name-only > <run-dir>/files-<N>.txt
+    grep -Ei -f <run-dir>/guard.ere <run-dir>/files-<N>.txt
+    gh pr diff <N> --repo <repo> > <run-dir>/diff-<N>.patch
+    awk -f <run-dir>/evidence.awk <run-dir>/diff-<N>.patch
+    ```
+
+    | Output | Result |
+    |--------|--------|
+    | Any command exits nonzero, except `grep` exit 1 | SKIP `needs-human: eligibility unreadable (<command>)` |
+    | First field `true` | SKIP `needs-human: draft` |
+    | Second field `true` | SKIP `needs-human: fork` |
+    | The `gh pr view` output is anything other than exactly one line of three fields `false`, `false` and a non-negative integer (for example empty, `null`, a missing field or extra output) | SKIP `needs-human: eligibility unreadable` |
+    | Third field above `--max-lines` | SKIP `needs-human: size <n> > <max>` |
+    | `grep` exits 0 | SKIP `needs-human: guarded path <first matching path>` |
+    | `awk` prints exactly the one line `none` | SKIP `needs-human: no test, docs-only or comment-only evidence` |
+    | `awk` prints exactly one line, and it is `test`, `docs` or `comments` | Eligible; record the evidence word |
+    | Any other `awk` output, including empty or multi-line output | SKIP `needs-human: eligibility unreadable` |
+
+    Do not read the diff files yourself. Show the result in a column of the
+    manifest table. For each eligible PR, also run
+    `gh pr view <N> --repo <repo> --json baseRefName --jq .baseRefName` and
+    record its output as `eligible_base`; if it exits nonzero or does not print
+    exactly one nonempty line, SKIP `needs-human: eligibility unreadable`. The
+    **Pre-merge re-check** compares against `eligible_base` and `fetched_sha`.
 5. If 0 PRs found, report Done with "No open PRs to triage" and stop.
 6. Print the PR manifest table to the operator:
 
@@ -116,6 +388,8 @@ Parse these from `$ARGUMENTS`:
 | 101 | Fix auth timeout | dependabot | fix/auth | ✅ | APPROVED |
 | 102 | Add dark mode | griffin | feat/dark | ❌ | CHANGES_REQUESTED |
 | ... | ... | ... | ... | ... | ... |
+
+Aged slot: #<N> (open <D> days) / none eligible (<K> waiting) / skipped (<reason>)
 
 Proceeding to parallel review wave...
 ```
@@ -131,6 +405,8 @@ The diffs never enter this session's context.
 It never marks a PR GREEN or BLOCKED: those still come only from a `/review`
 verdict, and every merge keeps its gate. Jev judges what a diff looks like, not
 whether it is correct.
+
+Under `--unattended` this wave is skipped entirely (see **Unattended mode**).
 
 **Run only when all of these hold**, otherwise print
 `Pre-filter: off (<reason>)` and go straight to Wave 1 with every PR on the
@@ -206,6 +482,8 @@ Full route:
    | **Full** | Everything else, including every PR whose item errored | `instruction-file`: forced Full regardless of `trivial` verdict | Unchanged: `skill review <pr-url>`, model `claude-opus-4-6` |
 
    If a PR matches both Light and Deferred, Deferred wins.
+   The PR marked **aged** in Wave 0 step 4a is routed as if it had been named in
+   `--prs`: it is never Deferred and it always takes the Full route.
    If a PR carries `override: instruction-file`, Full wins over Light (Deferred
    still wins over Full for draft or not-ready PRs not named in `--prs`).
 5. **Fail open.** If the Jev call errors, the server refuses the paths, or an
@@ -283,6 +561,7 @@ Present the triage table to the operator:
 - **Merge:** #101, #103 (sequential, CI-gated)
 - **Comment:** Post blocking findings to each BLOCKED PR before fix dispatch
 - **Fix:** #102, #104 (dispatch /fix-pr, push after test gate)
+- **Aged status:** if #102 (aged) is still unmerged when this run ends, post its blocker and next action as a PR comment
 - **Issue (advisory):** #101 has 2 low findings, #103 has 1 nit — track after merge
 
 Awaiting your approval to proceed. Reply with:
@@ -293,6 +572,9 @@ Awaiting your approval to proceed. Reply with:
 - "include <number>" — full-review a deferred PR now, then re-present this table
 - Any custom instruction
 ```
+
+Under `--unattended`, omit the approval prompt, do not wait, and continue to
+Wave 2 as **Unattended mode** describes; the rest of this section does not apply.
 
 **Wait for operator approval** via `ask_question` before proceeding to Wave 2.
 If on a non-interactive surface (daemon, one-shot), **stop here** — emit the
@@ -313,6 +595,9 @@ Execute buckets in this order: Merge → Fix. Each bucket is a sequential
 sub-wave. Never overlap buckets.
 
 #### 2A — Merge Green PRs
+
+Under `--unattended`, every stop, gate and prompt below resolves as **Unattended
+mode** describes; the merge itself follows the `--auto-merge` path.
 
 **0. Plan a conflict-minimizing merge order (local, no writes to any remote).**
 Merging green PRs in arbitrary order lets an early merge knock a later,
@@ -445,7 +730,11 @@ For each GREEN PR in that order, **sequentially** (never parallel):
       hides unfinished work.
    3. No partial issues: step 3 uses the default message. Continue to step 1b,
       except an accepted update rescan returns to step 1b sub-step 5.
-   4. One or more partial issues: never use the default merge message. Read
+   4. One or more partial issues: never use the default merge message.
+      Under `--unattended`, write nothing: move the PR to SKIP
+      `needs-human: closing keyword needs a rewrite` and go to the next PR.
+      The rest of this sub-step and the gate below never run unattended.
+      Otherwise read
       `gh api repos/{owner}/{repo} --jq .allow_squash_merge` under the fail
       closed read rule above, then build an explicit message:
       - Write the subject to `<run-dir>/merge-subject-<N>.txt`, starting from
@@ -502,30 +791,12 @@ For each GREEN PR in that order, **sequentially** (never parallel):
       | Repo docs | The path is listed under `linguist-generated` in `.gitattributes`, or AFK.md, CLAUDE.md or CONTRIBUTING names it (or a directory or glob containing it) as generated, ratchet or baseline content, or as the output of a documented regenerate or baseline-update command (the same search Wave 2B uses). |
       | This run | The path is in `merged_paths`, the set of paths changed by PRs merged earlier in this run (step 4 records it; empty before the first merge). |
 
-      If no path matches, go to sub-step 2a.
-   2a. **CI-freshness check (all PRs).** Regardless of whether any ratchet or
-       baseline path was matched, verify that the PR's last CI run was performed
-       on top of the current base:
-       ```
-       git merge-base --is-ancestor origin/<base> refs/pr-sim/<N>
-       ```
-       - Exit 0 → the PR branch already contains the current base tip. If no
-         ratchet/baseline path was matched, skip to step 2. If a ratchet/baseline
-         path was matched, continue to sub-step 3.
-       - Exit 1 → the PR branch is **behind** `origin/<base>`: its last green CI
-         run predates commits that have since landed on the base. The check passed
-         on a tree that no longer exists.
-         - If a ratchet/baseline path was matched: continue to sub-step 3
-           (the branch-update path already handles the refresh).
-         - Otherwise: move this PR to **SKIP** with reason "CI is stale — branch
-           is behind origin/<base> (<base_sha7>); update the branch
-           (`gh pr update-branch <N>`) and wait for a fresh green CI run before
-           merging. Refs #5079." Do not attempt merge; continue to the next PR.
-       - Any other exit or command failure → BLOCKED with the error text; never
-         merge on an unreadable result.
+      If no path matches, go to step 2. Under `--unattended`, go to sub-step 5
+      instead, so every PR passes the head CI poll (eligibility rule 6).
    3. First, if `base_check_count` is 0, go directly to step 2 without updating
       the branch. Record "#<N> touches <matched paths>; no CI in repo, merged
       without a fresh-base run" in the terminal summary only if merged.
+      Under `--unattended`, go to sub-step 5 instead of step 2 here.
       Otherwise, if `git merge-base --is-ancestor origin/<base> refs/pr-sim/<N>` exits 0,
       the branch already contains the current base: skip to sub-step 5.
       Otherwise the branch must be updated.
@@ -594,6 +865,15 @@ For each GREEN PR in that order, **sequentially** (never parallel):
         <fetched_sha> after 60 attempts" and go to the next PR.
       - Any other error, malformed JSON or unknown bucket: BLOCKED with the
         error text; never merge on an unreadable result.
+1c. **CI-on-current-base guard.** Even when step 1b did not trigger a branch update (the PR touched no ratchet/baseline paths and no sibling merged earlier), the PR's CI may have run against a base that has since moved — exactly the failure mode in issue #5079. Guard against this for every PR regardless of which paths it touches.
+   - Fetch the latest base tip: `git fetch origin <base> && base_tip=$(git rev-parse origin/<base>)`.
+   - Find the base commit the PR was actually tested against: `ci_base=$(git merge-base refs/pr-sim/<N> origin/<base>)`.
+   - If `ci_base == base_tip`: the PR's CI ran against the current base; proceed to step 2.
+   - If `ci_base != base_tip`: the last CI run predates the current tip of `origin/<base>` by at least one commit. **Do not merge.**
+     - Report: "CI for #<N> ran against <ci_base7> but origin/<base> is now at <base_tip7> — the green check is stale (<age> commits behind)." where `<age>` is `git rev-list --count <ci_base>..<base_tip>`.
+     - Without `--auto-merge` (and always for Light route PRs), inform the operator and move the PR to **SKIP** with reason "CI is stale (<ci_base7> → <base_tip7>); update the branch and re-triage to get a fresh run." Do not merge; do not trigger CI on behalf of the operator without an explicit instruction.
+     - Under `--auto-merge`: treat as a ratchet-path case — invoke `gh pr update-branch <N>` to merge the current base into the PR branch (inheriting the `--auto-merge` bypass from step 1b sub-step 4), wait for CI to pass using the sub-step 5 poll loop, and only then proceed to step 2. If the update or the CI poll fails, move to BLOCKED with the error text. Record "#<N> branch updated for stale-CI guard at <base_tip7>" in the terminal summary.
+     - Skip this check entirely when `base_check_count` is 0 (repo has no CI); proceed to step 2.
 2. Unless `--auto-merge` is set, confirm with operator:
    `"Merge #<N> '<title>' into <base>? (y/n)"`
    When step 1a rewrote the message, use this prompt instead, followed by the
@@ -601,7 +881,9 @@ For each GREEN PR in that order, **sequentially** (never parallel):
    `"Merge #<N> '<rewritten subject from merge-subject file>' into <base> with a rewritten message (closing keywords for partial issues <#I list> changed to Refs)? (y/n)"`
    `--auto-merge` does not cover PRs on the Light route: always confirm those
    individually, since they were reviewed on a cheaper model.
-3. Merge: `gh pr merge <N> --merge --delete-branch --match-head-commit <fetched_sha>`
+3. Under `--unattended`, run the **Pre-merge re-check** (Unattended mode)
+   first; merge only when it gives "Run the merge command".
+   Merge: `gh pr merge <N> --merge --delete-branch --match-head-commit <fetched_sha>`
    (Use `--merge` not `--squash` unless the PR is single-commit; respect repo's
    merge strategy if detectable from `gh api repos/{owner}/{repo}` settings.)
    When step 1a rewrote the message, run the `gh pr edit` from step 1a first if
@@ -657,6 +939,9 @@ terminal summary; do not silently count them as merged, SKIPped or BLOCKED.
 
 #### 2B — Fix Blocked PRs
 
+Under `--unattended`, skip this section: post nothing, dispatch nothing, and
+report each BLOCKED PR with its top blocking finding.
+
 **Before dispatching `/fix-pr`, post the blocking findings as a PR comment.**
 `/review` is read-only and never posts to GitHub, so the blocking findings exist
 only in the coordinator's context. `/fix-pr` builds its fix spec from GitHub
@@ -683,6 +968,12 @@ For each BLOCKED PR:
 - If 2+ blocked PRs: dispatch parallel `agent` calls, each calling `skill fix-pr <N>`.
   `/fix-pr` handles its own worktree creation internally, so no `isolation: "worktree"` is needed on the dispatch.
 - Max 3 concurrent fix agents (narrower than review wave — fixes are heavier).
+- The PR marked **aged**: its branch is at least a week behind a moving base, so
+  add this to its fix agent's instructions: if a conflict cannot be resolved
+  without choosing between what the PR intends and behaviour the base branch has
+  since changed or removed, publish nothing for that conflict, stop, and report
+  the decision that is needed. A wrong resolution can pass CI while silently
+  dropping one side's intent.
 - PRs moved here only because a sibling merge made them conflict: dispatch them
   after 2A has finished, once, so each is rebased onto the final base rather than
   once per sibling merge. Tell the fix agent: resolve code conflicts first, then,
@@ -703,6 +994,10 @@ After all fix agents return, present results:
 ```
 
 #### 2C — Track Advisory Findings from Merged GREEN PRs
+
+Under `--unattended`, the batch approval and the comment on an existing issue
+are replaced by the rules in **Unattended mode**; titles, labels, body files and
+the two dedup searches are unchanged.
 
 After merging GREEN PRs (Wave 2A), create tracking issues for any non-blocking
 findings (low, advisory, nit) that the review surfaced. These findings were not
@@ -778,12 +1073,43 @@ may reasonably skip all of them.
 
 ### Wave 3 — Re-review Fixed PRs (conditional)
 
+Waves 3 and 4 never run under `--unattended`.
+
 If any fixes were pushed in Wave 2B AND `--skip-fix` is not set:
 
 1. For each pushed fix, dispatch `/review <pr-url>` (single agent, not parallel —
    there are typically 1-2 fixed PRs).
 2. If the re-review returns GREEN, inform operator and offer to merge.
 3. If still BLOCKED, report findings and stop — do not loop.
+
+**Aged PR status (every run that marked a PR aged, with or without Wave 3).**
+When the aged PR is still open and unmerged at this point, whatever the reason
+(still BLOCKED after re-review, the fix agent stopped, `--skip-fix`, or the
+operator excluded it), record where it stands on the PR itself. Without that
+record, a later run cannot tell a PR that is waiting on someone from one that
+was simply never picked up again.
+
+1. Re-fetch it: `gh pr view <N> --json state,headRefOid`. If it is now MERGED or
+   CLOSED, skip the rest.
+2. Decide the single next action and who owns it. The owner is `maintainer` when
+   the next action is a decision only a human can make (answer a question, or
+   split, supersede or close the PR). Otherwise the owner is `agent`.
+3. Write `<run-dir>/aged-<N>.md` with `write_file` or a quoted heredoc redirected
+   to the file. Its first line must be exactly
+   `pr-triage: aged PR status @ <sha7> (next: agent)` or
+   `pr-triage: aged PR status @ <sha7> (next: maintainer)`, where `<sha7>` is the
+   first 7 characters of the head just fetched. Below it, give the exact blocker
+   (the finding with its `file:line`, the failing check, or the unresolved
+   conflict) and the next action.
+4. Post it: `gh pr comment <N> --body-file <run-dir>/aged-<N>.md`. This is the
+   comment the operator approved as **Aged status** at the Wave 1.5 gate. If
+   that approval was not given, do not post; print the file's contents in the
+   terminal summary instead.
+
+The first line is the marker Wave 0 step 4a reads. A later run passes over this
+PR while it is waiting and takes the next longest-open one. This skill never
+closes, splits or supersedes an aged PR: those stay with the maintainer and are
+only ever named as a next action.
 
 ### Wave 4 — Release (conditional, `--release` only)
 
@@ -875,6 +1201,7 @@ Report Done with a structured summary:
 | Skipped | — | — |
 | Deferred (pre-filter) | #108 | Not reviewed |
 | Still blocked | #107 | Needs upstream API change |
+| Aged slot | #87 | merged / fixed + pushed / status posted (next: agent or maintainer) / none eligible / skipped |
 | Release | — | <tag> (<url>) / skipped / not requested |
 
 Notes:
@@ -887,6 +1214,17 @@ Notes:
 7. PRs not attempted after a stopped merge loop: <PRs and stop reason, or none>.
 
 Session closed <N> of <M> PRs. Pre-filter: <on: X light, Y deferred | off: reason>.
+```
+
+Under `--unattended`, report this instead, compact enough to send as one chat
+message, followed by the Notes above when any is not none:
+
+```
+pr-triage --unattended <repo>: <L> landed, <H> need you, <B> blocked by review
+Landed: #101 (a1b2c3d), #103 (e4f5a6b)
+Needs you: #102 (guarded path .github/workflows/ci.yml), #108 (size 2460 > 300)
+Blocked by review: #104 (high: missing null check in auth.ts:41)
+Follow-ups: gh#552 for #101 / not filed (advisory or nit only): #103
 ```
 
 Delete the run dir after reporting: `rm -r <run-dir>`, using the literal path

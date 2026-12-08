@@ -9,13 +9,13 @@ skills: [review, fix-pr, contract]
 flags: [--repo, --max-rounds, --no-merge, --auto-merge, --no-issues, --nits, --dry-run]
 failure_modes:
   - UNREVIEWED_MERGE: "A commit lands on the head branch after the last review and gets merged unseen. Mitigation: merge passes --match-head-commit <reviewed_sha>; GitHub refuses the merge if the head moved."
+  - STALE_CI_ON_OLD_BASE: "The PR's last green CI run was measured against an older main tip; merging can silently break the base. Mitigation: Phase 2 step 3a compares the merge-base of reviewed_sha against origin/<base> and refuses to merge (offering a CI re-trigger) when they differ."
   - NONCONVERGENT_LOOP: "Each fix introduces a new blocker and the loop never ends. Mitigation: hard round cap, plus a convergence rule — the same blocking defect surviving two fix rounds is STALLED, never a third attempt."
   - LOST_FOLLOWUP: "A non-blocking finding is waived at merge time and never tracked. Mitigation: the per-finding ledger requires every finding to end in exactly one bucket; a finding with no bucket blocks the LANDED verdict."
   - REVIEW_FINDINGS_INVISIBLE_TO_FIX: "/review is read-only and never posts, so its findings exist only in the coordinator's context, while /fix-pr builds its spec from GitHub stores. Mitigation: land posts the blocking set as an issue-level PR comment (gh pr comment), which /fix-pr's Phase 1 source 3 (gh pr view --json comments) already harvests."
   - NESTED_REVIEW_COLLISION: "/review invoked from a subagent hits max_depth. Mitigation: context: load — land runs in the top-level coordinator and calls /review and /fix-pr directly, never from a fork."
   - DUPLICATE_ISSUES: "Follow-ups re-file something already tracked. Mitigation: search open issues per follow-up; comment on the existing issue instead of creating a new one."
   - STALE_LEDGER_TRUSTED: "A resumed run inherits an earlier run's flags, its 'no operator rules' line, or a round that never went through /review, and merges on that basis. Mitigation: resume re-runs preflight in full, takes flags only from the current invocation, and accepts a recorded round only when the ledger holds the verbatim Decision line at the current head SHA."
-  - STALE_CI: "A PR's last green CI run was performed against a base commit that predates the current tip of origin/<base>. The check passed on a tree that no longer exists, so it cannot guarantee the PR is clean on the real base. Mitigation: Phase 2 step 3a checks git merge-base --is-ancestor origin/<base> <reviewed_sha>; if the PR branch does not contain the current base, land stops at BLOCKED and instructs the operator to update the branch and re-run CI before merging."
 ---
 
 # land
@@ -127,23 +127,17 @@ Write to the ledger: `reviewed_sha`, the verbatim `Decision:` line, and one row 
 1. Re-fetch `gh pr view <pr> --json state,headRefOid,mergeable,mergeStateStatus`. MERGED by someone else → ALREADY-LANDED. CLOSED → BLOCKED.
 2. `headRefOid == reviewed_sha`. If it differs, the head moved after review → go back to 1b with one extra round allowed (no fix needed, just re-review).
 3. Checks green on `reviewed_sha` (re-run 1c).
-3a. **CI-freshness check.** Verify that the PR's last CI run was performed on top of
-    the current base, not a stale one. Run:
-    ```
-    git fetch origin <base>
-    git merge-base --is-ancestor origin/<base> <reviewed_sha>
-    ```
-    - Exit 0 → the PR branch already contains the current base tip; CI is fresh. Continue.
-    - Exit 1 → the PR branch is **behind** `origin/<base>`: its last green CI run
-      predates commits that have since landed on the base. The check passed on a
-      tree that no longer exists and cannot guarantee a clean merge.
-      Stop with **BLOCKED**: "PR #<N> last CI run is stale — branch is behind
-      origin/<base> (<base_sha7>). Update the branch (`gh pr update-branch <N>`)
-      and wait for a fresh green CI run before merging. Refs #5079."
-      Record in the ledger: `ci-freshness: STALE — origin/<base> <base_sha7> not
-      ancestor of <reviewed_sha7>`.
-    - Any other exit or command failure → BLOCKED with the error text; never merge
-      on an unreadable result.
+3a. **CI-on-current-base guard.** The PR's CI may have run against a base that has since moved. Refuse to merge on a stale green.
+   - Fetch the latest base tip: `git fetch origin <base> && base_tip=$(git rev-parse origin/<base>)`.
+   - Find the base commit the PR was tested against: `ci_base=$(git merge-base <reviewed_sha> origin/<base>)`.
+   - If `ci_base == base_tip` the PR was tested against the current base; proceed.
+   - If `ci_base != base_tip` the last CI run predates the current tip of `origin/<base>` by at least one commit. **Do not merge.**
+     - Report: "CI ran against <ci_base7> but origin/<base> is now at <base_tip7> — the green check is stale."
+     - Offer two options to the operator:
+       1. **Re-trigger CI** (default): `gh pr check-run create` is not available via gh CLI; instead use `gh workflow run` if the repo exposes a manual trigger, or else `gh pr comment <pr> --body-file <tmp>` posting `/rerun` or the repo's documented re-trigger command, and then poll (1c) until checks pass on `reviewed_sha`. Simpler: `gh api repos/{owner}/{repo}/check-runs` to find the workflow name, then `gh workflow run <name> --ref <headRefName>` — if that exits 0, poll 1c. If none of these succeed, instruct the operator to push an empty commit (`git commit --allow-empty`) to the PR branch to re-trigger CI.
+       2. **Stop at READY**: emit READY with the exact re-trigger instruction and do not merge.
+     - Unless `--auto-merge` is set, require explicit operator choice via `ask_question`. Under `--auto-merge`, default to option 1 (re-trigger) and log the action.
+     - After a successful re-trigger and passing CI, re-run step 3 (1c) and step 3a before proceeding.
 4. `mergeable == MERGEABLE`. If `mergeStateStatus` is `BLOCKED` for branch protection (a required approving review), stop at **READY** naming the missing requirement. Never bypass protection, never `--admin`.
 5. Authority: `--no-merge` → READY. Model-routed without `--auto-merge` → `ask_question` confirm ("Merge #N '<title>' at <sha7> via <strategy>?"). A decline or no handler → READY.
 6. Merge:

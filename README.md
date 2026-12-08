@@ -7,7 +7,7 @@ It is three skills that form one loop:
 | Skill | What it does | Gates |
 |-------|--------------|-------|
 | [`/tackle-issues`](skills/tackle-issues/SKILL.md) | Burns down N open issues in parallel, one worktree-isolated subagent and one PR per issue. | None. PRs are proposals, not mutations. |
-| [`/pr-triage`](skills/pr-triage/SKILL.md) | Reviews open PRs in parallel, triages them into merge / fix / follow-up buckets, then merges and fixes. | A human gate on every irreversible action. |
+| [`/pr-triage`](skills/pr-triage/SKILL.md) | Reviews open PRs in parallel, triages them into merge / fix / follow-up buckets, then merges and fixes. | A human gate on every irreversible action, except under the opt-in `--auto-merge` or `--unattended`. |
 | [`/land`](skills/land/SKILL.md) | Takes one PR all the way to merged: review, fix, re-review until nothing blocks (bounded), merge the exact reviewed SHA, file follow-up issues. | Typing `/land <PR>` is the merge approval; when a model routes it, the merge needs a confirm unless `--auto-merge` is passed. |
 
 `/tackle-issues` produces PRs cheaply; `/pr-triage` is the safety net that decides what actually lands across the queue; `/land` drives a single PR to convergence when one needs more than one fix pass.
@@ -26,12 +26,16 @@ afk plugin install griffinwork40/software-factory
 /tackle-issues --issues 101,104 --draft  # Specific issues, open as draft PRs
 /tackle-issues 5 --sort oldest            # Clear the backlog, oldest issues first
 /tackle-issues 5 --screen                # Skip underspecified issues
+/tackle-issues 5 --max-open-prs 20       # Stop at 20 or more open PRs; otherwise tackle at most 20 minus the open count
 
-/pr-triage                               # Review and triage all open PRs (up to 10)
+/pr-triage                               # Review and triage open PRs: the newest 10, plus the oldest stalled one
 /pr-triage --prs 101,102,105             # Triage specific PRs
 /pr-triage --skip-fix                    # Triage and merge only
 /pr-triage --sort oldest                 # Oldest PRs first
+/pr-triage --no-aged-slot                # Newest PRs only; do not add the oldest stalled PR
 /pr-triage --release                     # Triage, merge, then draft a GitHub release
+/pr-triage --unattended                  # No operator: land only eligible PRs, skip the rest as needs-human
+/pr-triage --unattended --max-lines 150 --guard-paths 'infra/**,db/**'  # Tighter size limit, extra guarded paths
 
 /land 101                                # Review, fix, re-review, merge, file follow-ups
 /land 101 --no-merge                     # Converge, then stop at READY
@@ -44,7 +48,11 @@ See each skill's `SKILL.md` for the full flag reference.
 
 ## Running it as a factory
 
-Both skills run fine on demand. To run them unattended, schedule them with the agent-afk daemon: for example an hourly `/tackle-issues 1` job against a repo with well-scoped issues, plus a periodic `/pr-triage` sweep, with a human doing the final merge. Choose the gates you are comfortable with; `/pr-triage` keeps every merge human-approved unless you pass `--auto-merge`.
+Both skills run fine on demand. To run them unattended, schedule them with the agent-afk daemon: for example an hourly `/tackle-issues 1` job against a repo with well-scoped issues, plus a periodic `/pr-triage` sweep, with a human doing the final merge. Choose the gates you are comfortable with; `/pr-triage` keeps every merge human-approved unless you pass `--auto-merge` or `--unattended`.
+
+`/pr-triage --unattended` is for a scheduled sweep with no one watching. It never prompts. It reviews and lands only PRs that pass a fixed eligibility rule: not a draft or a fork, at most `--max-lines` changed lines (default 300), no guarded path (CI config, release and publish scripts, package manifests and lockfiles, auth, secret, credential, permission, sandbox and security paths, agent instruction files, plus any `--guard-paths` globs), and either a test file changed or a docs-only or comment-only diff. Each lands only on a full review verdict of MERGE and green CI. Every other PR is left untouched and listed as needing you. It posts no comments, dispatches no fixes, never releases, and files a follow-up issue only for a merged PR with a finding of severity low or above. Without `--unattended`, `/pr-triage` behaves exactly as before and never merges without its existing human gates.
+
+`/tackle-issues --max-open-prs <cap>` keeps a scheduled issue burner from outrunning review: it stops when `<cap>` or more PRs are open and otherwise tackles only the remaining headroom (`<cap>` minus the open count). With an explicit `--issues` list it takes the first issues in the order given and lists the rest as skipped for the open-PR cap. An absent flag and `0` both mean no cap.
 
 ## Requirements
 

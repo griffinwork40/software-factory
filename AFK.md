@@ -2,10 +2,10 @@
 
 ## What This Is
 
-An agent-afk plugin (`griffinwork40/software-factory`, MIT, v0.2.0) that turns a GitHub backlog into merged PRs. It holds no code: it is three prompt-only skills, each a single `SKILL.md`, that form one loop:
+An agent-afk plugin (`griffinwork40/software-factory`, MIT, v0.4.0) that turns a GitHub backlog into merged PRs. It holds no code: it is three prompt-only skills, each a single `SKILL.md`, that form one loop:
 
 - `/tackle-issues`: burns down N open issues in parallel, one worktree-isolated subagent and one PR per issue. No gates; PRs are proposals.
-- `/pr-triage`: reviews open PRs in parallel, buckets them (merge / fix / follow-up), then merges and fixes behind a human gate on every irreversible action.
+- `/pr-triage`: reviews open PRs in parallel, buckets them (merge / fix / follow-up), then merges and fixes behind a human gate on every irreversible action, except where the opt-in `--auto-merge` or `--unattended` flag removes that gate.
 - `/land`: takes one PR to merged through a bounded review, fix, re-review loop, merges the exact reviewed SHA, and files deduped follow-up issues.
 
 `/tackle-issues` produces PRs cheaply; `/pr-triage` is the safety net that decides what lands across the queue; `/land` converges a single PR that needs more than one fix pass.
@@ -28,8 +28,8 @@ Verify a skill change by running it for real against a repo with open issues/PRs
 | Path | Purpose |
 |------|---------|
 | `.claude-plugin/plugin.json` | Plugin manifest (name, version, description, repo). Bump `version` on release. |
-| `skills/tackle-issues/SKILL.md` | ~180 lines. Steps 1-4: discover issues, present hit list, parallel `agent` dispatch, report. |
-| `skills/pr-triage/SKILL.md` | ~420 lines. Waves 0 (preflight), 0.5 (Jev pre-filter), 1 (parallel `/review`), 1.5 (triage gate), 2A/2B/2C (merge, fix, advisory issues), 3 (re-review). |
+| `skills/tackle-issues/SKILL.md` | ~220 lines. Steps 1-4: discover issues (with the opt-in `--max-open-prs` cap), present hit list, parallel `agent` dispatch, report. |
+| `skills/pr-triage/SKILL.md` | ~1140 lines. Unattended mode (opt-in `--unattended`: eligibility rules, guarded-path table, per-wave changes). Waves 0 (preflight, plus the aged slot that re-admits the longest-open stalled PR, and unattended eligibility), 0.5 (Jev pre-filter), 1 (parallel `/review`), 1.5 (triage gate), 2A/2B/2C (merge, fix, advisory issues), 3 (re-review). |
 | `skills/land/SKILL.md` | ~175 lines. Single PR to merged. Phases 0 (preflight, including the resume rules for an existing ledger), 1 (review/fix round loop with convergence check), 2 (merge gate at reviewed SHA), 3 (deduped follow-up issues), 4 (close and verdict). `context: load`: must run top-level, never from a subagent. |
 | `README.md` | User-facing overview, usage, requirements. Keep in sync with skill flags. |
 
@@ -50,7 +50,7 @@ History: both skills were imported with full history from the standalone repos `
 **Dispatch rules encoded in the skills** (preserve when editing):
 - Parallel fan-out uses one `agent` tool call per item, all issued in a single reply, with `isolation: "worktree"`. Not `compose` (commit `fd7cd1f`, `c9870de` moved away from it).
 - Cap concurrency at 5; larger batches go in waves of 5.
-- Merges are strictly sequential with a CI check between each. `--auto-merge` is the only bypass of the per-merge human gate.
+- Merges are strictly sequential with a CI check between each. `--auto-merge` and `--unattended` are the only bypasses of the per-merge human gate; `--unattended` merges only PRs that pass its deterministic eligibility rule and never prompts. Without either flag every merge is human-approved.
 - `/review` is read-only; only `/pr-triage` decides what gets posted to GitHub.
 - Subagent commits and PR bodies go through temp files written with the `write_file` tool or a quoted heredoc redirected to a file (`cat > <file> <<'EOF'`), then referenced via `git commit -F <file>` or `gh pr create --body-file <file>`. Never inline with `-m "..."` or `--body "..."`. Never use stdin heredocs (`git commit -F - <<'EOF'`) because macOS /bin/sh (bash 3.2) mis-parses apostrophes inside them. Temp files go in the worktree or run dir, never `/tmp`.
 - Subagents must not force-push, touch unrelated files, or combine issues.
