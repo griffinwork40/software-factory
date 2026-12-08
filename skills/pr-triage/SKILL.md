@@ -92,7 +92,7 @@ every wave not named here runs unchanged.
 | 0.5 | Skipped entirely, even with `--prefilter`. Print `Pre-filter: off (--unattended)`. No PR is ever on the Light or Deferred route |
 | 1 | Review only eligible PRs, all on the Full route |
 | 1.5 | Print the triage table without the approval prompt, do not wait, on any surface, and continue to 2A with eligible GREEN PRs only. Every SKIP reason from this wave (merged or closed, head moved, review failed) is written as `needs-human: <reason>` |
-| 2A | Behaves as under `--auto-merge` for Full route PRs, except that every PR passes the step 1b sub-step 5 head CI poll before step 2 (rule 6) and a PR that would need any step 1a rewrite or `gh pr edit` becomes SKIP `needs-human: closing keyword needs a rewrite`. Every stop, gate or prompt that remains (head moved, base red, pending or unreadable, no CI reported after a merge, a conflict of any kind, a failed read, a failed merge, and any other) becomes SKIP `needs-human: <reason>` for that PR. When the loop itself stops, every PR not yet attempted becomes SKIP `needs-human: merge loop stopped: <reason>`. Lockfile conflicts get no `/fix-pr` dispatch |
+| 2A | Behaves as under `--auto-merge` for Full route PRs, except that every PR passes the step 1b sub-step 5 head CI poll before step 2 (rule 6), every PR passes the **Pre-merge re-check** immediately before the step 3 merge command (rule 7), and a PR that would need any step 1a rewrite or `gh pr edit` becomes SKIP `needs-human: closing keyword needs a rewrite`. Every stop, gate or prompt that remains (head moved, base red, pending or unreadable, no CI reported after a merge, a conflict of any kind, a failed read, a failed merge, and any other) becomes SKIP `needs-human: <reason>` for that PR. When the loop itself stops, every PR not yet attempted becomes SKIP `needs-human: merge loop stopped: <reason>`. Lockfile conflicts get no `/fix-pr` dispatch |
 | 2B | No comment is posted and no `/fix-pr` is dispatched. BLOCKED PRs are only reported, each with its top blocking finding |
 | 2C | No batch approval. For each merged PR with at least one non-blocking finding at severity low or above, file one issue holding its non-blocking findings, after the same two dedup searches. On a dedup match, post nothing and note `existing #<n>` in the summary. Advisory-only and nit-only findings are listed in the summary and not filed |
 | 3, 4 | Do not run. No aged status comment is posted |
@@ -105,12 +105,44 @@ means not eligible.
 
 | # | Rule | Decided by |
 |---|------|------------|
-| 1 | Not a draft and not from a fork | `isDraft` and `isCrossRepository` both `false` |
-| 2 | Size | `additions + deletions` at or under `--max-lines` |
+| 1 | Not a draft and not from a fork | `isDraft` and `isCrossRepository` both exactly `false` |
+| 2 | Size | `additions + deletions` is a non-negative integer at or under `--max-lines` |
 | 3 | No guarded path | No changed path matches the guarded-path table below or a `--guard-paths` glob |
 | 4 | CI means something for this diff | `evidence.awk` prints exactly one line, and it is `test`, `docs` or `comments`. Any other output, including empty or multi-line output, means not eligible |
 | 5 | Review | Full route review returns `Decision: MERGE` (Wave 1.5 GREEN) |
 | 6 | Head CI | Every PR, whatever paths it touches, passes the Wave 2A step 1b sub-step 5 poll on `fetched_sha` before step 2: a nonempty list containing only `pass` or `skipping`, with `headRefOid` re-read and unchanged. Every other outcome is the one that poll's table defines, written as SKIP `needs-human: <reason>`. The base branch checks of Wave 2A also apply, unchanged |
+| 7 | Unchanged at merge | The **Pre-merge re-check** below passes immediately before the Wave 2A step 3 merge command |
+
+**Pre-merge re-check (rule 7).** Rules 1 to 4 are decided in Wave 0 step 4b,
+but the commit that is merged can differ from the one checked there: the base
+can be retargeted, the PR can be turned into a draft, or Wave 2A step 1b
+sub-step 4 can update the branch. Under `--unattended`, immediately before the
+Wave 2A step 3 merge command for a PR, and after every other Wave 2A step for
+that PR, run:
+
+```bash
+gh pr view <N> --repo <repo> --json headRefOid,baseRefName --jq '"\(.headRefOid) \(.baseRefName)"'
+```
+
+Then run every command in Wave 0 step 4b again for that PR, in the same order,
+which fetches the file list and the diff afresh and overwrites
+`files-<N>.txt` and `diff-<N>.patch`. `fetched_sha` is its value at this
+point: after a step 1b branch update it is the new head, so the re-check covers
+the commit the run itself created.
+
+| Output | Result |
+|--------|--------|
+| Any command exits nonzero, except `grep` exit 1 | SKIP `needs-human: changed since eligibility check (<command> failed)` |
+| The `gh pr view` output is not exactly one line holding two fields | SKIP `needs-human: changed since eligibility check (head or base unreadable)` |
+| First field differs from `fetched_sha` | SKIP `needs-human: changed since eligibility check (head <old_sha7> → <new_sha7>)` |
+| Second field differs from `eligible_base` recorded in Wave 0 step 4b | SKIP `needs-human: changed since eligibility check (base <old> → <new>)` |
+| The step 4b commands give any result other than eligible | SKIP `needs-human: changed since eligibility check (<step 4b reason>)` |
+| The step 4b commands give eligible with a different evidence word | SKIP `needs-human: changed since eligibility check (evidence <old> → <new>)` |
+| Head and base unchanged and step 4b gives eligible with the same evidence word | Run the merge command |
+
+A SKIP here means the merge command is not run for that PR; continue with the
+next PR. Wave 2A step 3 runs this check by reference; it is not repeated
+anywhere else.
 
 **Guarded-path table.** Matched case insensitively against each full path.
 It includes every instruction-file rule from Wave 0.5 step 3.
@@ -118,7 +150,7 @@ It includes every instruction-file rule from Wave 0.5 step 3.
 | Rule | Examples |
 |------|----------|
 | Instruction files: `SKILL.md`, `AFK.md`, `CLAUDE.md`, `AGENTS.md`, segments `skills`, `agents`, `commands`, `hooks`, `prompts`, `.claude`, and `plugin.json` at root or in `.claude-plugin` | `skills/x/SKILL.md`, `src/cli/commands/run.ts` |
-| CI configuration | `.github/**`, `.circleci/**`, `.gitlab-ci.yml`, `Jenkinsfile` |
+| CI configuration at any depth: a `.github` or `.circleci` directory, `.gitlab-ci.yml`, `azure-pipelines.yml`, `Jenkinsfile` | `.github/workflows/ci.yml`, `packages/x/.github/workflows/a.yml`, `ci/Jenkinsfile` |
 | Release, publish and deploy scripts: any file whose name contains `release`, `publish` or `deploy`, at any depth | `scripts/release.mjs`, `scripts/nested/release.sh`, `release.config.js` |
 | Package manifests and lockfiles | `package.json`, `pnpm-lock.yaml`, `Cargo.toml`, `go.sum`, `pyproject.toml`, `requirements.txt`, `Gemfile`, `pom.xml`, `*.lock` |
 | Sensitive segments: `auth`, `oauth`, `secret(s)`, `credential(s)`, `permission(s)`, `sandbox`, `security`, as a path segment or a `.`, `_` or `-` delimited part of one | `src/auth/x.ts`, `lib/oauth-client.go`, `config/secrets.yml` |
@@ -134,7 +166,8 @@ cat > <run-dir>/guard.ere <<'EOF'
 (^|/)\.claude-plugin/plugin\.json$
 ^plugin\.json$
 ^\.github/
-^(\.circleci/|\.gitlab-ci\.yml$|azure-pipelines\.yml$|jenkinsfile$)
+(^|/)\.github/
+(^|/)(\.circleci/|\.gitlab-ci\.yml$|azure-pipelines\.yml$|jenkinsfile$)
 (^|/)(scripts?|bin|tools|ci)/[^/]*(release|publish|deploy)
 (^|/)[^/]*(release|publish|deploy)[^/]*$
 (^|/)(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-(lock|workspace)\.yaml|bun\.lockb?|cargo\.toml|go\.(mod|sum|work)|pyproject\.toml|setup\.(py|cfg)|requirements[^/]*\.txt|pipfile|gemfile|[^/]*\.gemspec|composer\.json|pom\.xml|(build|settings)\.gradle(\.kts)?|[^/]*\.csproj|package\.(swift|resolved)|podfile|mix\.exs|pubspec\.yaml|\.npmrc|[^/]*\.lock)$
@@ -154,11 +187,13 @@ done >> <run-dir>/guard.ere
 ```
 
 **Evidence rule (rule 4).** Write this to `<run-dir>/evidence.awk` with a
-quoted heredoc. It prints `test` when any changed file is a test file, `docs`
-when every changed file is documentation, `comments` when every added and
-removed line in the other files is blank or a whole-line comment in a file type
-it knows, and `none` otherwise. A file with a documentation extension is never
-a test file, whatever directory it is in. A comment line that holds a tool
+quoted heredoc. It prints `test` when any changed file is a test source file,
+`docs` when every changed file is documentation, `comments` when every added
+and removed line in the other files is blank or a whole-line comment in a file
+type it knows, and `none` otherwise. A test source file matches the test-file
+path patterns and has a source extension from the `slash`, `hash` or `dash`
+lists below, so fixtures, snapshots, YAML, JSON and documentation under a tests
+directory never count as test files. A comment line that holds a tool
 directive (type checker, linter, coverage, formatter, bundler, build tag or
 encoding marker, matched case insensitively) or a Rust `///` or `//!` doc
 comment counts as code. A single-line block comment counts as a comment only
@@ -173,7 +208,7 @@ function flush() {
   if (path == "") return
   files++
   if (lp ~ /\.(md|mdx|markdown|rst|adoc)$/ || lp ~ /(^|\/)(license|licence|copying|notice|authors)(\.txt)?$/) { docs++; return }
-  if (path ~ /(^|\/)(test|tests|__tests__|spec|specs)\// || path ~ /[._-](test|spec)\.[A-Za-z0-9]+$/ || path ~ /(^|\/)test_[^\/]*\.py$/ || path ~ /[a-z0-9]Tests?\.(java|kt|cs|swift|scala)$/) tests++
+  if (style != "" && (path ~ /(^|\/)(test|tests|__tests__|spec|specs)\// || path ~ /[._-](test|spec)\.[A-Za-z0-9]+$/ || path ~ /(^|\/)test_[^\/]*\.py$/ || path ~ /[a-z0-9]Tests?\.(java|kt|cs|swift|scala)$/)) tests++
   if (binary || changed == 0 || style == "" || code > 0) other++
 }
 function directive(s) {
@@ -328,6 +363,7 @@ END {
     | Any command exits nonzero, except `grep` exit 1 | SKIP `needs-human: eligibility unreadable (<command>)` |
     | First field `true` | SKIP `needs-human: draft` |
     | Second field `true` | SKIP `needs-human: fork` |
+    | The `gh pr view` output is anything other than exactly one line of three fields `false`, `false` and a non-negative integer (for example empty, `null`, a missing field or extra output) | SKIP `needs-human: eligibility unreadable` |
     | Third field above `--max-lines` | SKIP `needs-human: size <n> > <max>` |
     | `grep` exits 0 | SKIP `needs-human: guarded path <first matching path>` |
     | `awk` prints exactly the one line `none` | SKIP `needs-human: no test, docs-only or comment-only evidence` |
@@ -335,7 +371,11 @@ END {
     | Any other `awk` output, including empty or multi-line output | SKIP `needs-human: eligibility unreadable` |
 
     Do not read the diff files yourself. Show the result in a column of the
-    manifest table.
+    manifest table. For each eligible PR, also run
+    `gh pr view <N> --repo <repo> --json baseRefName --jq .baseRefName` and
+    record its output as `eligible_base`; if it exits nonzero or does not print
+    exactly one nonempty line, SKIP `needs-human: eligibility unreadable`. The
+    **Pre-merge re-check** compares against `eligible_base` and `fetched_sha`.
 5. If 0 PRs found, report Done with "No open PRs to triage" and stop.
 6. Print the PR manifest table to the operator:
 
@@ -831,7 +871,9 @@ For each GREEN PR in that order, **sequentially** (never parallel):
    `"Merge #<N> '<rewritten subject from merge-subject file>' into <base> with a rewritten message (closing keywords for partial issues <#I list> changed to Refs)? (y/n)"`
    `--auto-merge` does not cover PRs on the Light route: always confirm those
    individually, since they were reviewed on a cheaper model.
-3. Merge: `gh pr merge <N> --merge --delete-branch --match-head-commit <fetched_sha>`
+3. Under `--unattended`, run the **Pre-merge re-check** (Unattended mode)
+   first; merge only when it gives "Run the merge command".
+   Merge: `gh pr merge <N> --merge --delete-branch --match-head-commit <fetched_sha>`
    (Use `--merge` not `--squash` unless the PR is single-commit; respect repo's
    merge strategy if detectable from `gh api repos/{owner}/{repo}` settings.)
    When step 1a rewrote the message, run the `gh pr edit` from step 1a first if
