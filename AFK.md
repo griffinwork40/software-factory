@@ -5,7 +5,7 @@
 An agent-afk plugin (`griffinwork40/software-factory`, MIT, v0.4.0) that turns a GitHub backlog into merged PRs. It holds no code: it is three prompt-only skills, each a single `SKILL.md`, that form one loop:
 
 - `/tackle-issues`: burns down N open issues in parallel, one worktree-isolated subagent and one PR per issue. No gates; PRs are proposals.
-- `/pr-triage`: reviews open PRs in parallel, buckets them (merge / fix / follow-up), then merges and fixes behind a human gate on every irreversible action.
+- `/pr-triage`: reviews open PRs in parallel, buckets them (merge / fix / follow-up), then merges and fixes behind a human gate on every irreversible action, except where the opt-in `--auto-merge` or `--unattended` flag removes that gate.
 - `/land`: takes one PR to merged through a bounded review, fix, re-review loop, merges the exact reviewed SHA, and files deduped follow-up issues.
 
 `/tackle-issues` produces PRs cheaply; `/pr-triage` is the safety net that decides what lands across the queue; `/land` converges a single PR that needs more than one fix pass.

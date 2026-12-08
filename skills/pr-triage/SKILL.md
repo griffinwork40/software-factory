@@ -35,17 +35,22 @@ on every irreversible operation.
    issue creation, and GH comment posting each require explicit operator approval.
    There are exactly two exceptions. First, `--auto-merge` opts into batch-merge
    of green PRs (still sequential with CI check between each). Second,
-   `--unattended` opts into the following and nothing else, with no operator
-   approval: merging Full route PRs that pass every rule in **Unattended
-   eligibility** and review as `Decision: MERGE`, through the same sequential,
-   CI-gated merge loop and the same step 1a PR body edit and step 1b branch
-   update that `--auto-merge` already permits; and filing one follow-up issue
-   per merged PR that has a finding at severity low or above (Wave 2C). It
-   posts no comments, dispatches no fixes and creates no release.
+   `--unattended` opts into exactly these public writes, with no operator
+   approval, and nothing else:
+
+   | Write | Condition |
+   |-------|-----------|
+   | The merge | Full route PR that passes every rule in **Unattended eligibility**, through the same sequential, CI-gated merge loop |
+   | A branch update | Wave 2A step 1b sub-step 4, only when the new head passes its two-parent and tree verification |
+   | A follow-up issue | One per merged PR that has a finding at severity low or above (Wave 2C) |
+
+   An unattended run edits no PR body, rewrites no merge message, posts no
+   comment, dispatches no fix and creates no release.
 2. **Reviews are read-only.** `/review` never posts to GitHub. This skill owns
    the decision of what to post and when.
 3. **Fix agents push directly.** Dispatch `/fix-pr` (no `--no-push`) so fixes
    are pushed to the PR branch immediately after passing the test gate.
+   This does not apply under `--unattended`, which dispatches no fix agent.
 4. **Sequential merges only.** Never merge two PRs in parallel. After each merge,
    verify CI / build before proceeding to the next.
 5. **Rate-limit awareness.** Cap concurrent review dispatches at 5. For >5 PRs,
@@ -83,11 +88,11 @@ every wave not named here runs unchanged.
 
 | Wave | Under `--unattended` |
 |------|----------------------|
-| 0 | Step 1a refuses `--unattended` together with `--release`. Step 4b computes eligibility for every fetched PR, including the aged one. Ineligible PRs go straight to SKIP `needs-human: <rule that failed>` and are never reviewed |
+| 0 | Step 1a refuses `--unattended` together with `--release` and validates `--guard-paths`. Step 2 stops unless the cwd repository is the target repository. Step 2a stops when another pr-triage session is detected. Step 4b computes eligibility for every fetched PR, including the aged one. Ineligible PRs go straight to SKIP `needs-human: <rule that failed>` and are never reviewed |
 | 0.5 | Skipped entirely, even with `--prefilter`. Print `Pre-filter: off (--unattended)`. No PR is ever on the Light or Deferred route |
 | 1 | Review only eligible PRs, all on the Full route |
 | 1.5 | Print the triage table without the approval prompt, do not wait, on any surface, and continue to 2A with eligible GREEN PRs only. Every SKIP reason from this wave (merged or closed, head moved, review failed) is written as `needs-human: <reason>` |
-| 2A | Behaves as under `--auto-merge` for Full route PRs. Every stop, gate or prompt that remains (head moved, base red, pending or unreadable, no CI reported after a merge, a conflict of any kind, a failed read, a failed merge, and any other) becomes SKIP `needs-human: <reason>` for that PR. When the loop itself stops, every PR not yet attempted becomes SKIP `needs-human: merge loop stopped: <reason>`. Lockfile conflicts get no `/fix-pr` dispatch |
+| 2A | Behaves as under `--auto-merge` for Full route PRs, except that every PR passes the step 1b sub-step 5 head CI poll before step 2 (rule 6) and a PR that would need any step 1a rewrite or `gh pr edit` becomes SKIP `needs-human: closing keyword needs a rewrite`. Every stop, gate or prompt that remains (head moved, base red, pending or unreadable, no CI reported after a merge, a conflict of any kind, a failed read, a failed merge, and any other) becomes SKIP `needs-human: <reason>` for that PR. When the loop itself stops, every PR not yet attempted becomes SKIP `needs-human: merge loop stopped: <reason>`. Lockfile conflicts get no `/fix-pr` dispatch |
 | 2B | No comment is posted and no `/fix-pr` is dispatched. BLOCKED PRs are only reported, each with its top blocking finding |
 | 2C | No batch approval. For each merged PR with at least one non-blocking finding at severity low or above, file one issue holding its non-blocking findings, after the same two dedup searches. On a dedup match, post nothing and note `existing #<n>` in the summary. Advisory-only and nit-only findings are listed in the summary and not filed |
 | 3, 4 | Do not run. No aged status comment is posted |
@@ -103,9 +108,9 @@ means not eligible.
 | 1 | Not a draft and not from a fork | `isDraft` and `isCrossRepository` both `false` |
 | 2 | Size | `additions + deletions` at or under `--max-lines` |
 | 3 | No guarded path | No changed path matches the guarded-path table below or a `--guard-paths` glob |
-| 4 | CI means something for this diff | `evidence.awk` prints `test`, `docs` or `comments` |
+| 4 | CI means something for this diff | `evidence.awk` prints exactly one line, and it is `test`, `docs` or `comments`. Any other output, including empty or multi-line output, means not eligible |
 | 5 | Review | Full route review returns `Decision: MERGE` (Wave 1.5 GREEN) |
-| 6 | CI | The Wave 2A checks, unchanged |
+| 6 | Head CI | Every PR, whatever paths it touches, passes the Wave 2A step 1b sub-step 5 poll on `fetched_sha` before step 2: a nonempty list containing only `pass` or `skipping`, with `headRefOid` re-read and unchanged. Every other outcome is the one that poll's table defines, written as SKIP `needs-human: <reason>`. The base branch checks of Wave 2A also apply, unchanged |
 
 **Guarded-path table.** Matched case insensitively against each full path.
 It includes every instruction-file rule from Wave 0.5 step 3.
@@ -114,7 +119,7 @@ It includes every instruction-file rule from Wave 0.5 step 3.
 |------|----------|
 | Instruction files: `SKILL.md`, `AFK.md`, `CLAUDE.md`, `AGENTS.md`, segments `skills`, `agents`, `commands`, `hooks`, `prompts`, `.claude`, and `plugin.json` at root or in `.claude-plugin` | `skills/x/SKILL.md`, `src/cli/commands/run.ts` |
 | CI configuration | `.github/**`, `.circleci/**`, `.gitlab-ci.yml`, `Jenkinsfile` |
-| Release, publish and deploy scripts | `scripts/release.mjs`, `bin/publish.sh`, `release.config.js` |
+| Release, publish and deploy scripts: any file whose name contains `release`, `publish` or `deploy`, at any depth | `scripts/release.mjs`, `scripts/nested/release.sh`, `release.config.js` |
 | Package manifests and lockfiles | `package.json`, `pnpm-lock.yaml`, `Cargo.toml`, `go.sum`, `pyproject.toml`, `requirements.txt`, `Gemfile`, `pom.xml`, `*.lock` |
 | Sensitive segments: `auth`, `oauth`, `secret(s)`, `credential(s)`, `permission(s)`, `sandbox`, `security`, as a path segment or a `.`, `_` or `-` delimited part of one | `src/auth/x.ts`, `lib/oauth-client.go`, `config/secrets.yml` |
 
@@ -131,14 +136,16 @@ cat > <run-dir>/guard.ere <<'EOF'
 ^\.github/
 ^(\.circleci/|\.gitlab-ci\.yml$|azure-pipelines\.yml$|jenkinsfile$)
 (^|/)(scripts?|bin|tools|ci)/[^/]*(release|publish|deploy)
-^[^/]*(release|publish|deploy)[^/]*$
+(^|/)[^/]*(release|publish|deploy)[^/]*$
 (^|/)(package(-lock)?\.json|npm-shrinkwrap\.json|pnpm-(lock|workspace)\.yaml|bun\.lockb?|cargo\.toml|go\.(mod|sum|work)|pyproject\.toml|setup\.(py|cfg)|requirements[^/]*\.txt|pipfile|gemfile|[^/]*\.gemspec|composer\.json|pom\.xml|(build|settings)\.gradle(\.kts)?|[^/]*\.csproj|package\.(swift|resolved)|podfile|mix\.exs|pubspec\.yaml|\.npmrc|[^/]*\.lock)$
 (^|[/._-])(auth|authn|authz|authentication|authorization|oauth|secrets?|credentials?|permissions?|sandbox(es)?|security)([/._-]|$)
 EOF
 ```
 
-For `--guard-paths`, append each glob as a regex anchored to the full path
-(`**/` any directories, `**` anything, `*` and `?` within one segment):
+For `--guard-paths`, split the value on commas and trim each element (Wave 0
+step 1a has already refused bad input), then append each glob as a regex
+anchored to the full path (`**/` any directories, `**` anything, `*` and `?`
+within one segment):
 
 ```bash
 for g in <glob> <glob>; do
@@ -150,32 +157,46 @@ done >> <run-dir>/guard.ere
 quoted heredoc. It prints `test` when any changed file is a test file, `docs`
 when every changed file is documentation, `comments` when every added and
 removed line in the other files is blank or a whole-line comment in a file type
-it knows, and `none` otherwise. Unknown file types, binary files, shebang lines
-and block comment continuation lines are not decidable, so they give `none`.
+it knows, and `none` otherwise. A file with a documentation extension is never
+a test file, whatever directory it is in. A comment line that holds a tool
+directive (type checker, linter, coverage, formatter, bundler, build tag or
+encoding marker, matched case insensitively) or a Rust `///` or `//!` doc
+comment counts as code. A single-line block comment counts as a comment only
+when the first `*/` after its opening `/*` ends the line. Unknown file types,
+configuration formats (YAML, TOML), binary files, shebang lines and block
+comment continuation lines are not decidable, so they give `none`. Known
+limitation: a line inside a multi-line string or JSX text that begins with a
+comment marker is misread as a comment, and the Full review is the backstop.
 
 ```awk
 function flush() {
   if (path == "") return
   files++
-  if (path ~ /(^|\/)(test|tests|__tests__|spec|specs)\// || path ~ /[._-](test|spec)\.[A-Za-z0-9]+$/ || path ~ /(^|\/)test_[^\/]*\.py$/ || path ~ /[a-z0-9]Tests?\.(java|kt|cs|swift|scala)$/) tests++
   if (lp ~ /\.(md|mdx|markdown|rst|adoc)$/ || lp ~ /(^|\/)(license|licence|copying|notice|authors)(\.txt)?$/) { docs++; return }
+  if (path ~ /(^|\/)(test|tests|__tests__|spec|specs)\// || path ~ /[._-](test|spec)\.[A-Za-z0-9]+$/ || path ~ /(^|\/)test_[^\/]*\.py$/ || path ~ /[a-z0-9]Tests?\.(java|kt|cs|swift|scala)$/) tests++
   if (binary || changed == 0 || style == "" || code > 0) other++
+}
+function directive(s) {
+  s = tolower(s)
+  return s ~ /@ts-|eslint|tslint|jshint|jslint|istanbul|c8 ignore|v8 ignore|prettier-ignore|biome-ignore|deno-|webpack|turbopack|@vite|@jsx|@flow|@jest-|@vitest-|sourcemappingurl|<reference|go:|\+build|nolint|noqa|nosec|type:|pragma|pylint|mypy|pyright|ruff|fmt:|isort:|rubocop|frozen_string_literal|:nocov:|shellcheck|clippy|rustfmt|swiftlint|ktlint|phpcs|phpstan|psalm|@suppress|@generated|coding[:=]|encoding:|-\*-|vim:/
 }
 /^diff --git / {
   flush(); path = $0; sub(/^.* b\//, "", path); lp = tolower(path)
   binary = 0; changed = 0; code = 0; inhunk = 0; style = ""
   if (lp ~ /\.(c|h|cc|cpp|cxx|hpp|cs|go|java|js|jsx|mjs|cjs|ts|tsx|mts|cts|kt|kts|rs|scala|swift|dart|php)$/) style = "slash"
-  else if (lp ~ /\.(py|rb|sh|bash|zsh|yml|yaml|toml|r|pl|ex|exs|tf)$/) style = "hash"
+  else if (lp ~ /\.(py|rb|sh|bash|zsh|r|pl|ex|exs|tf)$/) style = "hash"
   else if (lp ~ /\.(sql|lua|hs)$/) style = "dash"
   next
 }
 /^Binary files / { binary = 1; next }
 /^@@/ { inhunk = 1; next }
 inhunk && /^[-+]/ {
-  changed++; line = substr($0, 2); sub(/^[ \t]+/, "", line)
+  changed++; line = substr($0, 2); sub(/^[ \t]+/, "", line); sub(/[ \t\r]+$/, "", line)
   if (line == "") next
+  if (directive(line)) { code++; next }
+  if (style == "slash" && line ~ /^\/\/[\/!]/) { code++; next }
   if (style == "slash" && line ~ /^\/\//) next
-  if (style == "slash" && line ~ /^\/\*.*\*\/$/ && line !~ /\*\/.*\/\*/) next
+  if (style == "slash" && line ~ /^\/\*/) { rest = substr(line, 3); i = index(rest, "*/"); if (i > 0 && i == length(rest) - 1) next }
   if (style == "hash" && line ~ /^#/ && line !~ /^#!/) next
   if (style == "dash" && line ~ /^--/) next
   code++
@@ -202,9 +223,18 @@ END {
    **Fail closed** if not met.
 1a. **Flag check.** Stop before any fetch, naming the conflicting flags, if
     `--unattended` is combined with `--release`, or if `--max-lines` or
-    `--guard-paths` is passed without `--unattended`. Otherwise this step does
-    nothing.
+    `--guard-paths` is passed without `--unattended`. Under `--unattended`,
+    also stop if `--guard-paths` is passed and, after splitting on commas and
+    trimming each element, the value is empty, any element is empty, or any
+    glob contains whitespace or the character `@` (the glob conversion uses
+    `@D@` and `@A@` as placeholders). Otherwise this step does nothing.
 2. Determine target repo from `--repo` flag or `gh repo view --json nameWithOwner`.
+   Under `--unattended`, always run
+   `gh repo view --json nameWithOwner -q .nameWithOwner` in the cwd, because
+   the Wave 2A merge, branch update and checks commands act on the cwd
+   repository. Stop before any fetch, in one line, if that command exits
+   nonzero or prints nothing, or if `--repo` was passed and differs from its
+   output when compared case insensitively.
 2a. **Concurrent-run detection (warn-only).** Call `list_sessions` and scan the
     results for any other live session whose prompt or skill invocation references
     the skill name `pr-triage`. A session matches if its text contains the literal
@@ -225,6 +255,9 @@ END {
 
     Then call the `bash` tool with `sleep 10` to pause before continuing.
     This is advisory — do not hard-gate on it.
+    Under `--unattended`, do not print the warning and do not sleep: when such
+    a session is found, stop before reviewing or merging anything and report
+    in one line `pr-triage --unattended <repo>: stopped, another pr-triage session is running (<id>)`.
     False positives are possible (e.g. a session that already finished but
     appears live); the warning is advisory, not a hard gate. If `list_sessions`
     is not available in the current tool surface, skip this step silently.
@@ -297,8 +330,9 @@ END {
     | Second field `true` | SKIP `needs-human: fork` |
     | Third field above `--max-lines` | SKIP `needs-human: size <n> > <max>` |
     | `grep` exits 0 | SKIP `needs-human: guarded path <first matching path>` |
-    | `awk` prints `none` | SKIP `needs-human: no test, docs-only or comment-only evidence` |
-    | Otherwise | Eligible; record the evidence word |
+    | `awk` prints exactly the one line `none` | SKIP `needs-human: no test, docs-only or comment-only evidence` |
+    | `awk` prints exactly one line, and it is `test`, `docs` or `comments` | Eligible; record the evidence word |
+    | Any other `awk` output, including empty or multi-line output | SKIP `needs-human: eligibility unreadable` |
 
     Do not read the diff files yourself. Show the result in a column of the
     manifest table.
@@ -655,7 +689,11 @@ For each GREEN PR in that order, **sequentially** (never parallel):
       hides unfinished work.
    3. No partial issues: step 3 uses the default message. Continue to step 1b,
       except an accepted update rescan returns to step 1b sub-step 5.
-   4. One or more partial issues: never use the default merge message. Read
+   4. One or more partial issues: never use the default merge message.
+      Under `--unattended`, write nothing: move the PR to SKIP
+      `needs-human: closing keyword needs a rewrite` and go to the next PR.
+      The rest of this sub-step and the gate below never run unattended.
+      Otherwise read
       `gh api repos/{owner}/{repo} --jq .allow_squash_merge` under the fail
       closed read rule above, then build an explicit message:
       - Write the subject to `<run-dir>/merge-subject-<N>.txt`, starting from
@@ -712,10 +750,12 @@ For each GREEN PR in that order, **sequentially** (never parallel):
       | Repo docs | The path is listed under `linguist-generated` in `.gitattributes`, or AFK.md, CLAUDE.md or CONTRIBUTING names it (or a directory or glob containing it) as generated, ratchet or baseline content, or as the output of a documented regenerate or baseline-update command (the same search Wave 2B uses). |
       | This run | The path is in `merged_paths`, the set of paths changed by PRs merged earlier in this run (step 4 records it; empty before the first merge). |
 
-      If no path matches, go to step 2.
+      If no path matches, go to step 2. Under `--unattended`, go to sub-step 5
+      instead, so every PR passes the head CI poll (eligibility rule 6).
    3. First, if `base_check_count` is 0, go directly to step 2 without updating
       the branch. Record "#<N> touches <matched paths>; no CI in repo, merged
       without a fresh-base run" in the terminal summary only if merged.
+      Under `--unattended`, go to sub-step 5 instead of step 2 here.
       Otherwise, if `git merge-base --is-ancestor origin/<base> refs/pr-sim/<N>` exits 0,
       the branch already contains the current base: skip to sub-step 5.
       Otherwise the branch must be updated.

@@ -57,7 +57,7 @@ gh pr list --state open --limit 5000 --json number --jq length
 If the command exits with a nonzero status, stop with **Blocked:** unable to count open PRs. If the count is at or above `<cap>`, stop without discovering issues or dispatching anything, and report:
 > **Stopped:** <count> PRs are open in `<repo>`, at or above `--max-open-prs <cap>`. Run `/pr-triage` first to clear the queue.
 
-Otherwise the headroom is `<cap>` minus the count. If the requested issue count (the positional `<N>`, or the number of `--issues`) is larger than the headroom, tackle only the first headroom-many issues that pass the selection below, and keep the requested count when building the discovery `--limit`.
+Otherwise the headroom is `<cap>` minus the count. If the requested issue count (the positional `<N>`, or the number of `--issues`) is larger than the headroom, tackle only the first headroom-many issues that pass the selection below, and keep the requested count when building the discovery `--limit`. For an explicit `--issues` list, take the first `<headroom>` issues that pass verification in the order given, and list every other passing issue in the Skipped at selection table with the reason `open-PR cap`.
 
 Run `git fetch origin` once. Record:
 - `<default-branch>` via `gh repo view --json defaultBranchRef -q .defaultBranchRef.name`
@@ -135,7 +135,10 @@ If any candidates were skipped during selection, append a "Skipped at selection"
 | 200 | Update auth flow | Claimed by open PR #211 |
 | 202 | Crash on null input | screened: bug without reproduction |
 | 205 | Add retry logic | Already done — merged in PR #198, PR #201 |
+| 206 | Add export flag | open-PR cap |
 ```
+
+The `open-PR cap` row appears only when `--max-open-prs` cut an explicit `--issues` list.
 
 ### Step 3 — Parallel dispatch
 
