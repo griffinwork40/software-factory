@@ -2,7 +2,7 @@
 
 ## What This Is
 
-An agent-afk plugin (`griffinwork40/software-factory`, MIT, v0.4.0) that turns a GitHub backlog into merged PRs. It holds no code: it is three prompt-only skills, each a single `SKILL.md`, that form one loop:
+An agent-afk plugin (`griffinwork40/software-factory`, MIT, v0.4.1) that turns a GitHub backlog into merged PRs. It holds no code: it is three prompt-only skills, each a single `SKILL.md`, that form one loop:
 
 - `/tackle-issues`: burns down N open issues in parallel, one worktree-isolated subagent and one PR per issue. No gates; PRs are proposals.
 - `/pr-triage`: reviews open PRs in parallel, buckets them (merge / fix / follow-up), then merges and fixes behind a human gate on every irreversible action, except where the opt-in `--auto-merge` or `--unattended` flag removes that gate.
@@ -29,7 +29,7 @@ Verify a skill change by running it for real against a repo with open issues/PRs
 |------|---------|
 | `.claude-plugin/plugin.json` | Plugin manifest (name, version, description, repo). Bump `version` on release. |
 | `skills/tackle-issues/SKILL.md` | ~220 lines. Steps 1-4: discover issues (with the opt-in `--max-open-prs` cap), present hit list, parallel `agent` dispatch, report. |
-| `skills/pr-triage/SKILL.md` | ~1140 lines. Unattended mode (opt-in `--unattended`: eligibility rules, guarded-path table, per-wave changes). Waves 0 (preflight, plus the aged slot that re-admits the longest-open stalled PR, and unattended eligibility), 0.5 (Jev pre-filter), 1 (parallel `/review`), 1.5 (triage gate), 2A/2B/2C (merge, fix, advisory issues), 3 (re-review). |
+| `skills/pr-triage/SKILL.md` | ~1140 lines. Unattended mode (opt-in `--unattended`: eligibility rules, review memory, the Wave 2A route, guarded-path table, per-wave changes). Waves 0 (preflight, plus the aged slot that re-admits the longest-open stalled PR, and the unattended walk that drops failing CI and remembered reviews, then takes `--limit` eligible PRs), 0.5 (Jev pre-filter), 1 (parallel `/review`), 1.5 (triage gate), 2A/2B/2C (merge, fix, advisory issues), 3 (re-review). |
 | `skills/land/SKILL.md` | ~175 lines. Single PR to merged. Phases 0 (preflight, including the resume rules for an existing ledger), 1 (review/fix round loop with convergence check), 2 (merge gate at reviewed SHA), 3 (deduped follow-up issues), 4 (close and verdict). `context: load`: must run top-level, never from a subagent. |
 | `README.md` | User-facing overview, usage, requirements. Keep in sync with skill flags. |
 
