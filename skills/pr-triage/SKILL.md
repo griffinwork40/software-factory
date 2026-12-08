@@ -19,6 +19,7 @@ failure_modes:
   - DUPLICATE_ADVISORY_ISSUES: "Wave 2C creates advisory issues that duplicate existing open issues. Mitigation: session-unique tag in title; exact title-prefix match search; recent-issue search (last hour) before creating; comment on existing issue instead, or skip creation."
   - CONCURRENT_RUN_MERGE_RACE: "Two parallel pr-triage runs on the same repo can both pass the pre-merge state check before either completes gh pr merge. Mitigation: Wave 0 warns when a sibling pr-triage session is detected via list_sessions; --match-head-commit is the last-resort hard guard (GitHub rejects the second merge if the head moved). The TOCTOU window between the final state check and the merge call is accepted as irreducible without repo-side locking."
   - CONCURRENT_RUN_ISSUE_DEDUP_RACE: "Two parallel runs can both search for an existing issue, find nothing, and both create the same follow-up issue. Mitigation: session-unique tag in the issue title makes each run's issues distinct; recent-issue search (last hour) before filing catches a sibling's just-created issue."
+  - STALE_CI_ON_OLD_BASE: "A PR's last green CI run was measured against an older base tip; merging can silently break the base branch even though all checks appear green. Mitigation: Wave 2A step 1c compares git merge-base of the PR head against origin/<base> and refuses to merge (or triggers a branch update under --auto-merge) when the CI base lags behind the current tip."
 ---
 
 # PR Triage — decision-support orchestrator
@@ -618,6 +619,15 @@ For each GREEN PR in that order, **sequentially** (never parallel):
         <fetched_sha> after 60 attempts" and go to the next PR.
       - Any other error, malformed JSON or unknown bucket: BLOCKED with the
         error text; never merge on an unreadable result.
+1c. **CI-on-current-base guard.** Even when step 1b did not trigger a branch update (the PR touched no ratchet/baseline paths and no sibling merged earlier), the PR's CI may have run against a base that has since moved — exactly the failure mode in issue #5079. Guard against this for every PR regardless of which paths it touches.
+   - Fetch the latest base tip: `git fetch origin <base> && base_tip=$(git rev-parse origin/<base>)`.
+   - Find the base commit the PR was actually tested against: `ci_base=$(git merge-base refs/pr-sim/<N> origin/<base>)`.
+   - If `ci_base == base_tip`: the PR's CI ran against the current base; proceed to step 2.
+   - If `ci_base != base_tip`: the last CI run predates the current tip of `origin/<base>` by at least one commit. **Do not merge.**
+     - Report: "CI for #<N> ran against <ci_base7> but origin/<base> is now at <base_tip7> — the green check is stale (<age> commits behind)." where `<age>` is `git rev-list --count <ci_base>..<base_tip>`.
+     - Without `--auto-merge` (and always for Light route PRs), inform the operator and move the PR to **SKIP** with reason "CI is stale (<ci_base7> → <base_tip7>); update the branch and re-triage to get a fresh run." Do not merge; do not trigger CI on behalf of the operator without an explicit instruction.
+     - Under `--auto-merge`: treat as a ratchet-path case — invoke `gh pr update-branch <N>` to merge the current base into the PR branch (inheriting the `--auto-merge` bypass from step 1b sub-step 4), wait for CI to pass using the sub-step 5 poll loop, and only then proceed to step 2. If the update or the CI poll fails, move to BLOCKED with the error text. Record "#<N> branch updated for stale-CI guard at <base_tip7>" in the terminal summary.
+     - Skip this check entirely when `base_check_count` is 0 (repo has no CI); proceed to step 2.
 2. Unless `--auto-merge` is set, confirm with operator:
    `"Merge #<N> '<title>' into <base>? (y/n)"`
    When step 1a rewrote the message, use this prompt instead, followed by the
