@@ -89,7 +89,7 @@ every wave not named here runs unchanged.
 
 | Wave | Under `--unattended` |
 |------|----------------------|
-| 0 | Step 1a refuses `--unattended` together with `--release` and validates `--guard-paths`. Step 2 stops unless the cwd repository is the target repository. Step 2a stops when another pr-triage session is detected. Step 4 fetches every open PR (or exactly the `--prs` list). Step 4b walks them in fetch order: a PR with a failed or cancelled check on its head, or one the **Review memory** holds at its current head, is Blocked and never reviewed; every other PR gets the eligibility rules until `--limit` PRs are eligible. Ineligible PRs go straight to SKIP `needs-human: <rule that failed>` and are never reviewed |
+| 0 | Step 1a refuses `--unattended` together with `--release` and validates `--guard-paths`. Step 2 stops unless the cwd repository is the target repository. Step 2a stops when another pr-triage session is detected. Step 4 fetches every open PR (or exactly the `--prs` list). Step 4b walks them in fetch order: a PR with a failed or cancelled check on its head, one whose head has no check runs and no commit statuses at all, or one the **Review memory** holds at its current head, is Blocked, never reviewed and not counted toward `--limit`; every other PR gets the eligibility rules until `--limit` PRs are eligible. Ineligible PRs go straight to SKIP `needs-human: <rule that failed>` and are never reviewed |
 | 0.5 | Skipped entirely, even with `--prefilter`. Print `Pre-filter: off (--unattended)`. No PR is ever on the Light or Deferred route |
 | 1 | Review only eligible PRs, all on the Full route |
 | 1.5 | Print the triage table without the approval prompt, do not wait, on any surface, and continue to 2A with eligible GREEN PRs only. Every SKIP reason from this wave (merged or closed, head moved, review failed) is written as `needs-human: <reason>` |
@@ -147,10 +147,12 @@ anywhere else.
 
 **Review memory.** A PR whose review returned `Decision: DO NOT MERGE` is not
 reviewed again while its head is unchanged. The memory is the file
-`.afk/pr-triage/memory.txt` under the repository root (the cwd, which Wave 0
-step 2 has confirmed is the target repository). It sits outside `.afk/tmp/`,
-so deleting a run dir never deletes it. It must be git-ignored in the target
-repository: the skill appends to it only when `git check-ignore` confirms that.
+`.afk/tmp/pr-triage-memory.txt` under the repository root (the cwd, which
+Wave 0 step 2 has confirmed is the target repository). It sits beside the run
+dirs, so it is git-ignored wherever they are, and the run dir cleanup in
+**Terminal State** never deletes it. Clearing `.afk/tmp/` only costs one repeat
+review per remembered PR. It must be git-ignored in the target repository: the
+skill appends to it only when `git check-ignore` confirms that.
 It is read and written only with the shell commands in Wave 0 step 4b and Wave
 2B. One line per entry, four space separated fields, the last running to the
 end of the line:
@@ -185,6 +187,11 @@ Every branch update merges the base tip fetched immediately before it, so a PR
 gets at most two updates per run (one in step 1b, one in step 1c) and at most
 one per base tip. Any failure on the way is the SKIP or BLOCKED outcome of the
 step where it happens, written as SKIP `needs-human: <reason>`.
+
+Known limit: after a step 1c update the base can move again while the second
+poll runs, and since the run does not re-enter step 1c, that PR can merge with
+CI one base tip behind; this is the price of a bounded route, and the base
+check after each merge (step 4) is the backstop.
 
 **Guarded-path table.** Matched case insensitively against each full path.
 It includes every instruction-file rule from Wave 0.5 step 3.
@@ -356,11 +363,12 @@ END {
      It fetches every open PR, not `<limit>` of them (step 4b applies
      `--limit` after its filters), and writes one tab separated line per PR to
      `<run-dir>/walk.tsv` in fetch order: number, `headRefOid`, the count of
-     failed or cancelled checks on the head, URL, author, branch, review decision, title. Add
+     failed or cancelled checks on the head, the count of all check runs and
+     commit statuses on the head, URL, author, branch, review decision, title. Add
      `--search "sort:created-asc"` for `--sort oldest`, as above.
 
      ```bash
-     gh pr list --repo <repo> --state open --limit 1000 --json number,headRefOid,url,author,headRefName,reviewDecision,title,statusCheckRollup --jq '.[] | [(.number | tostring), .headRefOid, ([.statusCheckRollup[]? | select(((.conclusion // "") | IN("FAILURE", "CANCELLED", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED")) or ((.state // "") | IN("FAILURE", "ERROR")))] | length | tostring), .url, .author.login, .headRefName, .reviewDecision, .title] | join("\t")' > <run-dir>/walk.tsv
+     gh pr list --repo <repo> --state open --limit 1000 --json number,headRefOid,url,author,headRefName,reviewDecision,title,statusCheckRollup --jq '.[] | [(.number | tostring), .headRefOid, ([.statusCheckRollup[]? | select(((.conclusion // "") | IN("FAILURE", "CANCELLED", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED")) or ((.state // "") | IN("FAILURE", "ERROR")))] | length | tostring), ([.statusCheckRollup[]?] | length | tostring), .url, .author.login, .headRefName, .reviewDecision, .title] | join("\t")' > <run-dir>/walk.tsv
      ```
 
      A nonzero exit stops the run before any review, in one line. If
@@ -369,7 +377,9 @@ END {
      With `--prs`, write the same line for each named PR in the order given,
      using `gh pr view <N> --repo <repo>` with the same `--json` fields and the
      same `--jq` expression without its leading `.[] | `, appended with `>>`.
-     A check still running has no conclusion yet and is not counted.
+     A check still running has no conclusion yet: it is not counted as
+     failed, but it is counted in the fourth field, so a PR whose checks are
+     all still running is kept.
    Record each PR's `headRefOid` as `fetched_sha` for later staleness checks.
 4a. **Aged slot (all-open discovery only).** Skip this step when `--prs`,
     `--no-aged-slot` or `--sort oldest` was given (`--sort oldest` already starts
@@ -414,10 +424,10 @@ END {
        and run it:
 
        ```bash
-       cat .afk/pr-triage/memory.txt > <run-dir>/memory.txt 2>/dev/null || : > <run-dir>/memory.txt
+       cat .afk/tmp/pr-triage-memory.txt > <run-dir>/memory.txt 2>/dev/null || : > <run-dir>/memory.txt
        cat > <run-dir>/walk.awk <<'EOF'
        BEGIN { while ((getline line < sf) > 0) { n = split(line, s, " "); if (n >= 4 && s[1] ~ /^[0-9]+$/ && length(s[2]) == 40 && s[2] !~ /[^0-9a-f]/ && s[3] ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) seen[s[1] " " s[2]] = s[3] } }
-       { if ($3 != "0") print $1 "\tci"; else if (($1 " " $2) in seen) print $1 "\tseen\t" seen[$1 " " $2]; else print $1 "\tcandidate" }
+       { if ($3 != "0") print $1 "\tci"; else if ($4 == "0") print $1 "\tnochecks"; else if (($1 " " $2) in seen) print $1 "\tseen\t" seen[$1 " " $2]; else print $1 "\tcandidate" }
        EOF
        awk -F'\t' -v sf=<run-dir>/memory.txt -f <run-dir>/walk.awk <run-dir>/walk.tsv > <run-dir>/walk-class.tsv
        ```
@@ -425,8 +435,11 @@ END {
        | Second field | Result |
        |--------------|--------|
        | `ci` | Blocked `CI failing on head`; not reviewed |
+       | `nochecks` | Blocked `no checks on head`: no check run and no commit status on the head, so the Wave 2A poll could never pass; not reviewed |
        | `seen` | Blocked `unchanged since review on <third field>`; not reviewed |
        | `candidate` | Goes to sub-step 2 |
+
+       A Blocked PR never counts toward `<limit>`; only candidates can.
 
        If `awk` exits nonzero, or `walk-class.tsv` does not hold exactly one
        line per line of `walk.tsv`, stop the run before any review, in one line.
@@ -1045,12 +1058,12 @@ line breaks replaced by spaces and the date from `date -u +%Y-%m-%d`:
 cat > <run-dir>/memory-<N>.txt <<'EOF'
 <N> <fetched_sha> <YYYY-MM-DD> <top blocking finding>
 EOF
-git check-ignore -q .afk/pr-triage/memory.txt && mkdir -p .afk/pr-triage && cat <run-dir>/memory-<N>.txt >> .afk/pr-triage/memory.txt
+git check-ignore -q .afk/tmp/pr-triage-memory.txt && cat <run-dir>/memory-<N>.txt >> .afk/tmp/pr-triage-memory.txt
 ```
 
 If the second command exits nonzero, follow the write failure row of the
 **Review memory** table (`git check-ignore` exit 1 means the reason is
-`.afk/pr-triage/ is not git-ignored`).
+`.afk/tmp/pr-triage-memory.txt is not git-ignored`).
 
 **Before dispatching `/fix-pr`, post the blocking findings as a PR comment.**
 `/review` is read-only and never posts to GitHub, so the blocking findings exist
@@ -1338,7 +1351,8 @@ Landed: #103 (e4f5a6b)
 Needs you, guarded path: #102, #110
 Needs you, size over 300: #108, #109, #111
 Blocked, CI failing on head: #95, #97
-Blocked, unchanged since review on 2026-01-05: #90
+Blocked, no checks on head: #92
+Blocked, unchanged since review: #88, #90, #91
 Blocked by review: #104 (high: missing null check in auth.ts:41), #105 (critical: token logged)
 Follow-ups: gh#552 for #101 / not filed (advisory or nit only): #103
 ```
@@ -1347,11 +1361,13 @@ Follow-ups: gh#552 for #101 / not filed (advisory or nit only): #103
 |------|------|
 | `Landed` | One line per merged PR, with its merge commit SHA7 |
 | `Needs you, <reason>` | One line per reason, listing PR numbers only. The reason is the SKIP reason without its per PR detail: no path, line count, SHA, check name or command text |
-| `Blocked, <reason>` | One line per Wave 0 step 4b reason, listing PR numbers only; `unchanged since review` gets one line per date |
+| `Blocked, <reason>` | One line per Wave 0 step 4b reason (`CI failing on head`, `no checks on head`, `unchanged since review`), listing PR numbers only. Every PR dropped by the **Review memory** is on the one `unchanged since review` line, with no date, so the summary does not grow with the memory |
 | `Blocked by review` | One line for the PRs blocked by this run's reviews (at most `<limit>` plus the aged PR), each with its top blocking finding cut to 60 characters |
 | `<R> not reached` | The count only, never the numbers |
 
 Delete the run dir after reporting: `rm -r <run-dir>`, using the literal path
 recorded at run start. Only proceed with deletion if the path starts with
 `.afk/tmp/pr-triage-`; never delete `.afk/tmp/` itself or any other run's
-directory. This cleanup runs regardless of whether Wave 0.5 ran.
+directory. Under `--unattended`, the **Review memory** file
+`.afk/tmp/pr-triage-memory.txt` also starts with that prefix but is not a run
+dir: never delete it. This cleanup runs regardless of whether Wave 0.5 ran.
