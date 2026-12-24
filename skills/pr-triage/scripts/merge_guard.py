@@ -15,8 +15,14 @@ Exit codes:
   75  another process held the lock for the whole wait; not merged
   76  PR state, head, base branch or base tip changed; not merged
   77  merge command ran, but its outcome could not be confirmed
-  128+N  stopped by signal N before the merge command; not merged
-  other  exit code of `gh pr merge`, with the PR confirmed still unmerged
+  129, 130, 143  stopped by SIGHUP, SIGINT or SIGTERM before the merge command;
+      not merged. Once the merge command may be running, these are ignored
+  other  exit code of `gh pr merge`, with the PR confirmed still unmerged. A gh
+      code equal to one of 64, 69, 70, 74, 75, 76 or 77 is reported as 1
+
+A signal the guard cannot or does not handle, such as SIGKILL (137 in a shell),
+can end it at any point. gh runs in its own session and can still finish the
+merge, so read the PR back before deciding anything.
 """
 
 import argparse
@@ -81,7 +87,9 @@ def repo_name(value):
 def branch_name(value):
     if (not value or value[0] in "-/" or value[-1] in "/." or ".." in value
             or "//" in value or "@{" in value
-            or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", value)):
+            or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", value)
+            # Legal in git, but callers put this name in shell commands.
+            or re.search(r"[\"'`$&|;<>(){}!#]", value)):
         raise argparse.ArgumentTypeError("invalid branch name: %r" % value)
     return value
 

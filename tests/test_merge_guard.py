@@ -26,7 +26,14 @@ def log(event):
         handle.write(json.dumps([event, time.time(), os.getpid(), args]) + "\n")
 merged = os.path.join(root, "merged")
 if args[0] == "api" and "/git/ref/" in args[1]:
-    print(conf["new_tip"] if os.path.exists(merged) else conf["tip"])
+    tip = conf["tip"]
+    if os.path.exists(merged):
+        with open(os.path.join(root, "tips"), "a+") as handle:
+            handle.seek(0)
+            if len(handle.readlines()) >= conf["stale_tip_reads"]:
+                tip = conf["new_tip"]
+            handle.write(tip + "\n")
+    print(tip)
 elif args[0] == "api":
     print(conf["names"].get(args[1][len("repos/"):], args[1][len("repos/"):]))
 elif args[:2] == ["pr", "view"]:
@@ -69,13 +76,23 @@ class MergeGuardTest(unittest.TestCase):
         """One fake GitHub: a directory holding its answers and its merge log."""
         conf = dict(state="OPEN", head=HEAD, base="main", tip=BASE, new_tip=MOVED, names={},
                     view_fails=False, view_fails_after=False, orphan=False,
-                    merge_seconds=0, merges=True, merge_exit=0)
+                    merge_seconds=0, merges=True, merge_exit=0, stale_tip_reads=0)
         conf.update(changes)
         path = os.path.join(self.root, name)
         os.mkdir(path)
         with open(os.path.join(path, "conf.json"), "w") as handle:
             json.dump(conf, handle)
         return path
+
+    @staticmethod
+    def change(world, **changes):
+        path = os.path.join(world, "conf.json")
+        with open(path) as handle:
+            conf = json.load(handle)
+        conf.update(changes)
+        with open(path + ".new", "w") as handle:
+            json.dump(conf, handle)
+        os.replace(path + ".new", path)
 
     def start(self, world, *extra, **options):
         values = {"--repo": "o/r", "--pr": "7", "--head-sha": HEAD, "--base": "main",
@@ -159,6 +176,31 @@ class MergeGuardTest(unittest.TestCase):
         self.assertEqual(self.finish(first)[0], 0)
         self.assertEqual(second_code, 76)
         self.assertIn("base tip changed", err)
+
+    def test_base_that_moves_during_the_lock_wait_is_refused(self):
+        # The tip is still the validated one when the waiter starts, so a check
+        # made before taking the lock would pass and the stale merge would run.
+        holder, waiter = self.world("w", merge_seconds=3), self.world("w2")
+        first = self.start(holder)
+        self.wait_for_merge_start(holder)
+        run = self.start(waiter, values={"--pr": "8"})
+        self.assertIn("waiting", run.stderr.readline())
+        self.change(waiter, tip=MOVED)
+        self.assertIsNone(first.poll(), "the holder must still have the lock")
+        code, _, err = self.finish(run)
+        self.assertEqual(code, 76, err)
+        self.assertIn("base tip changed", err)
+        self.assertEqual(self.events(waiter), [])
+        self.assertEqual(self.finish(first)[0], 0)
+
+    def test_merge_waits_until_the_new_tip_is_visible(self):
+        world = self.world("w", stale_tip_reads=1)
+        code, _, err = self.run_guard(world)
+        self.assertEqual(code, 0, err)
+        path = os.path.join(world, "tips")
+        self.assertTrue(os.path.exists(path), "base tip never read after the merge")
+        with open(path) as handle:
+            self.assertEqual(handle.read().split(), [BASE, MOVED])
 
     def test_renamed_repo_shares_the_lock(self):
         holder = self.world("w", merge_seconds=2)
@@ -268,6 +310,18 @@ class MergeGuardTest(unittest.TestCase):
             with self.subTest(flag=flag, value=value):
                 self.assertEqual(self.run_guard(world, values={flag: value})[0], 64)
         self.assertEqual(self.events(world), [])
+
+    def test_base_name_with_shell_metacharacters_is_refused(self):
+        world = self.world("bad")
+        for character in "\"'`$&|;<>(){}!#*?[\\~ \n":
+            with self.subTest(character=character):
+                self.assertEqual(self.run_guard(world, values={"--base": "a%sb" % character})[0], 64)
+        self.assertEqual(self.events(world), [])
+        for i, name in enumerate(("release/1.2_x-y+z@w=v", "função/日本")):
+            with self.subTest(name=name):
+                code, _, err = self.run_guard(self.world("ok%d" % i, base=name),
+                                              values={"--base": name})
+                self.assertEqual(code, 0, err)
 
     def test_missing_arguments(self):
         result = subprocess.run([sys.executable, GUARD, "--repo", "o/r"], stderr=subprocess.PIPE)
