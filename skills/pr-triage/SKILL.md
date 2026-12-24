@@ -19,7 +19,8 @@ failure_modes:
   - SCRATCH_DIR_COLLISION: "Two concurrent pr-triage sessions share scratch paths and corrupt each other's state. Mitigation: per-run scratch directory with timestamp and random suffix."
   - UNREVIEWED_HEAD_MERGE: "PR head moves after review but before merge, landing unreviewed commits. Mitigation: --match-head-commit on every merge; GitHub refuses if the head moved."
   - DUPLICATE_ADVISORY_ISSUES: "Wave 2C creates advisory issues that duplicate existing open issues. Mitigation: session-unique tag in title; exact title-prefix match search; recent-issue search (last hour) before creating; comment on existing issue instead, or skip creation."
-  - CONCURRENT_RUN_MERGE_RACE: "Two parallel pr-triage runs on the same repo can both pass the pre-merge state check before either completes gh pr merge. Mitigation: Wave 0 warns when a sibling pr-triage session is detected via list_sessions; --match-head-commit is the last-resort hard guard (GitHub rejects the second merge if the head moved). The TOCTOU window between the final state check and the merge call is accepted as irreducible without repo-side locking."
+  - CONCURRENT_RUN_MERGE_RACE: "Two pr-triage runs merge different PRs into the same repo at the same time and invalidate each other's CI. Mitigation: every merge goes through scripts/merge_guard.py, which holds a per-repo lock on this machine and re-checks PR state, head and base tip before merging; --match-head-commit stays as the hard guard on the head. The lock does not cover other machines, other tools or a person merging by hand; the base tip re-check narrows that window but cannot close it."
+  - MERGE_LOCK_TIMEOUT: "Another run on this machine holds the merge lock for the whole wait. Mitigation: guard exit 75 moves that PR to SKIP and the merge loop continues; the kernel frees the lock when its holder exits or dies, so there is never a stale lock to clean up."
   - CONCURRENT_RUN_ISSUE_DEDUP_RACE: "Two parallel runs can both search for an existing issue, find nothing, and both create the same follow-up issue. Mitigation: session-unique tag in the issue title makes each run's issues distinct; recent-issue search (last hour) before filing catches a sibling's just-created issue."
   - STALE_CI_ON_OLD_BASE: "A PR's last green CI run was measured against an older base tip; merging can silently break the base branch even though all checks appear green. Mitigation: Wave 2A step 1c compares git merge-base of the PR head against origin/<base> and refuses to merge (or triggers a branch update under --auto-merge) when the CI base lags behind the current tip."
 ---
@@ -53,7 +54,11 @@ on every irreversible operation.
    are pushed to the PR branch immediately after passing the test gate.
    This does not apply under `--unattended`, which dispatches no fix agent.
 4. **Sequential merges only.** Never merge two PRs in parallel. After each merge,
-   verify CI / build before proceeding to the next.
+   verify CI / build before proceeding to the next. **Every merge goes through
+   the merge guard** (Wave 2A step 3), in every mode and wave, including merges
+   run from a script, a loop, a background job or a subagent. Never run
+   `gh pr merge` directly, never merge through `gh api`, and never write either
+   into a script: call the guard there instead.
 5. **Rate-limit awareness.** Cap concurrent review dispatches at 5. For >5 PRs,
    run in waves of 5.
 
@@ -89,11 +94,11 @@ every wave not named here runs unchanged.
 
 | Wave | Under `--unattended` |
 |------|----------------------|
-| 0 | Step 1a refuses `--unattended` together with `--release` and validates `--guard-paths`. Step 2 stops unless the cwd repository is the target repository. Step 2a stops when another pr-triage session is detected. Step 4 fetches every open PR (or exactly the `--prs` list). Step 4b walks them in fetch order: a PR with a failed or cancelled check on its head, one whose head has no check runs and no commit statuses at all, or one the **Review memory** holds at its current head, is Blocked, never reviewed and not counted toward `--limit`; every other PR gets the eligibility rules until `--limit` PRs are eligible. Ineligible PRs go straight to SKIP `needs-human: <rule that failed>` and are never reviewed |
+| 0 | Step 1a refuses `--unattended` together with `--release` and validates `--guard-paths`. Step 2 stops unless the cwd repository is the target repository. Step 2a only warns when another pr-triage session is detected, without the pause; it never stops the run. Step 4 fetches every open PR (or exactly the `--prs` list). Step 4b walks them in fetch order: a PR with a failed or cancelled check on its head, one whose head has no check runs and no commit statuses at all, or one the **Review memory** holds at its current head, is Blocked, never reviewed and not counted toward `--limit`; every other PR gets the eligibility rules until `--limit` PRs are eligible. Ineligible PRs go straight to SKIP `needs-human: <rule that failed>` and are never reviewed |
 | 0.5 | Skipped entirely, even with `--prefilter`. Print `Pre-filter: off (--unattended)`. No PR is ever on the Light or Deferred route |
 | 1 | Review only eligible PRs, all on the Full route |
 | 1.5 | Print the triage table without the approval prompt, do not wait, on any surface, and continue to 2A with eligible GREEN PRs only. Every SKIP reason from this wave (merged or closed, head moved, review failed) is written as `needs-human: <reason>` |
-| 2A | Behaves as under `--auto-merge` for Full route PRs, except that every PR passes the step 1b sub-step 5 head CI poll and then step 1c before step 2 (rule 6), every PR passes the **Pre-merge re-check** immediately before the step 3 merge command (rule 7), and a PR that would need any step 1a rewrite or `gh pr edit` becomes SKIP `needs-human: closing keyword needs a rewrite`. Every stop, gate or prompt that remains (head moved, base red, pending or unreadable, no CI reported after a merge, a conflict of any kind, a failed read, a failed merge, and any other) becomes SKIP `needs-human: <reason>` for that PR. When the loop itself stops, every PR not yet attempted becomes SKIP `needs-human: merge loop stopped: <reason>`. Lockfile conflicts get no `/fix-pr` dispatch |
+| 2A | Behaves as under `--auto-merge` for Full route PRs, except that every PR passes the step 1b sub-step 5 head CI poll and then step 1c before step 2 (rule 6), every PR passes the **Pre-merge re-check** immediately before the step 3 merge command (rule 7), and a PR that would need any step 1a rewrite or `gh pr edit` becomes SKIP `needs-human: closing keyword needs a rewrite`. Every stop, gate or prompt that remains (head moved, base red, pending or unreadable, where a base pending after guard exit 76 first gets the step 3 **Pending base poll**, no CI reported after a merge, a conflict of any kind, a failed read, a failed merge, and any other) becomes SKIP `needs-human: <reason>` for that PR. When the loop itself stops, every PR not yet attempted becomes SKIP `needs-human: merge loop stopped: <reason>`. Lockfile conflicts get no `/fix-pr` dispatch |
 | 2B | No comment is posted and no `/fix-pr` is dispatched. Each BLOCKED PR is recorded in the **Review memory** and reported with its top blocking finding |
 | 2C | No batch approval. For each merged PR with at least one non-blocking finding at severity low or above, file one issue holding its non-blocking findings, after the same two dedup searches. On a dedup match, post nothing and note `existing #<n>` in the summary. Advisory-only and nit-only findings are listed in the summary and not filed |
 | 3, 4 | Do not run. No aged status comment is posted |
@@ -170,8 +175,8 @@ end of the line:
 
 **Wave 2A route under `--unattended`.** Each PR follows this one path. Step
 1c is entered only from the first poll pass, and the second poll pass always
-leads to step 2, so a PR cannot loop between step 1b, step 1c and the sub-step
-5 poll:
+leads to step 2, so within one pass a PR cannot loop between step 1b, step 1c
+and the sub-step 5 poll:
 
 | Order | Step | Next |
 |-------|------|------|
@@ -181,17 +186,17 @@ leads to step 2, so a PR cannot loop between step 1b, step 1c and the sub-step
 | 4 | Step 1c finds `ci_base` equal to `base_tip`, or `base_check_count` is 0 | Step 2 |
 | 5 | Step 1c finds the green check stale: its `--auto-merge` branch, run as step 1b sub-step 4 with that sub-step's verification and step 1a rescan | Sub-step 5 poll, second pass |
 | 6 | Sub-step 5 poll, second pass, passing | Step 2, never step 1c again |
-| 7 | Step 2, then the **Pre-merge re-check**, then the step 3 merge | Step 4 |
+| 7 | Step 2, then the **Pre-merge re-check**, then the step 3 merge guard | Step 4 on exit 0. On exit 76, the step 3 base check with its **Pending base poll**, then order 1 again, within the step 3 limit of two restarts per PR. Any other exit is the step 3 outcome |
 
 Every branch update merges the base tip fetched immediately before it, so a PR
-gets at most two updates per run (one in step 1b, one in step 1c) and at most
-one per base tip. Any failure on the way is the SKIP or BLOCKED outcome of the
-step where it happens, written as SKIP `needs-human: <reason>`.
+gets at most two updates per pass through this route (one in step 1b, one in
+step 1c) and at most one per base tip. Any failure on the way is the SKIP or
+BLOCKED outcome of the step where it happens, written as SKIP
+`needs-human: <reason>`.
 
-Known limit: after a step 1c update the base can move again while the second
-poll runs, and since the run does not re-enter step 1c, that PR can merge with
-CI one base tip behind; this is the price of a bounded route, and the base
-check after each merge (step 4) is the backstop.
+The base can move again while the second poll runs, and the run does not
+re-enter step 1c in that pass. The merge guard covers this: it refuses with
+exit 76 when the base tip is no longer `validated_base_sha`.
 
 **Guarded-path table.** Matched case insensitively against each full path.
 It includes every instruction-file rule from Wave 0.5 step 3.
@@ -319,39 +324,49 @@ END {
    repository. Stop before any fetch, in one line, if that command exits
    nonzero or prints nothing, or if `--repo` was passed and differs from its
    output when compared case insensitively.
-2a. **Concurrent-run detection (warn-only).** Call `list_sessions` and scan the
-    results for any other live session whose prompt or skill invocation references
-    the skill name `pr-triage`. A session matches if its text contains the literal
-    string `pr-triage`; repo matching is not required (repo context is often
-    absent mid-session). **Note:** this detection window is narrow — sessions may
-    start or finish between the `list_sessions` call and the merge attempt, so
-    false negatives are possible. `--match-head-commit` (Wave 2A step 3) is the
-    hard backstop for any miss. A false positive is acceptable
-    (the warning is advisory). If any such session is found, print a prominent
-    warning:
+2a. **Concurrent-run detection (warning only, in every mode).** Call
+    `list_sessions` and look for another live session whose text contains the
+    literal string `pr-triage`. The result is a hint and nothing more: it misses
+    runs whose text lacks that string, and it matches sessions whose run ended
+    hours ago. It never stops the run, skips a PR or changes a later step. What
+    keeps two runs from merging at the same time is the merge guard (Wave 2A
+    step 3). If a session matches, print:
 
     ```
-    ⚠️  WARNING: another pr-triage session appears to be running (session <id>);
-    it may be targeting this repo (<repo>). Concurrent runs can race on merges
-    and issue filing. Recommended: cancel one session before proceeding.
-    Continuing in 10 seconds — press Ctrl-C to abort.
+    ⚠️  WARNING: another pr-triage session may be running (session <id>);
+    it may be targeting this repo (<repo>). Merges are serialized by the merge
+    guard, but both runs may review the same PRs and file duplicate issues.
+    Continuing in 10 seconds. Press Ctrl-C to abort.
     ```
 
-    Then call the `bash` tool with `sleep 10` to pause before continuing.
-    This is advisory — do not hard-gate on it.
-    Under `--unattended`, do not print the warning and do not sleep: when such
-    a session is found, stop before reviewing or merging anything and report
-    in one line `pr-triage --unattended <repo>: stopped, another pr-triage session is running (<id>)`.
-    False positives are possible (e.g. a session that already finished but
-    appears live); the warning is advisory, not a hard gate. If `list_sessions`
-    is not available in the current tool surface, skip this step silently.
+    Then call the `bash` tool with `sleep 10` and continue. Under
+    `--unattended`, omit the last line of the warning, do not sleep, and
+    continue at once. In every mode, add the Note
+    `another pr-triage session may have been running: <id>` to the terminal
+    summary. If `list_sessions` is not available in the current tool surface or
+    fails, skip this step silently.
+2b. **Merge guard check.** Run:
+
+    ```bash
+    python3 "${PLUGIN_ROOT}/skills/pr-triage/scripts/merge_guard.py" --check
+    ```
+
+    AFK fills in the plugin path when it loads this skill. If the path above
+    still shows a variable and that variable is not set in the shell, use
+    `scripts/merge_guard.py` in the directory that holds this `SKILL.md`.
+    Record the literal path that worked as `<guard>`, use it in every later
+    command, and write it literally into any script you generate. **Fail
+    closed** if the check exits nonzero or `python3` (3.7 or later) is missing:
+    stop before any review and report the error text. Never merge without the
+    guard.
 3. Create the per-run scratch directory used by all later waves. Generate the name
    **once** with:
    `echo ".afk/tmp/pr-triage-$(date +%Y%m%d-%H%M%S)-$(openssl rand -hex 3)"`
    Record the literal string it prints (e.g. `.afk/tmp/pr-triage-20240101-120000-a1b2c3`);
    this is the **run dir**. Use that literal string — never a shell variable — in
    every subsequent command, tool argument, and file path that references it.
-   Run `mkdir -p <run-dir>` immediately.
+   Run `mkdir -p <run-dir>` immediately. The part of its name after `pr-triage-`
+   (e.g. `20240101-120000-a1b2c3`) is `<run-id>`, also always written literally.
 4. Fetch open PRs:
    - If `--prs` provided: `gh pr view <N> --json number,title,headRefName,headRefOid,url,author,reviewDecision,statusCheckRollup,isDraft` for each.
    - Otherwise: `gh pr list --state open --limit <limit> --json number,title,headRefName,headRefOid,url,author,reviewDecision,statusCheckRollup,isDraft,createdAt`.
@@ -381,6 +396,21 @@ END {
      failed, but it is counted in the fourth field, so a PR whose checks are
      all still running is kept.
    Record each PR's `headRefOid` as `fetched_sha` for later staleness checks.
+
+   **Base name rule (every mode and wave).** A branch name can hold characters
+   the shell would run, and later commands contain `<base>`. Take `<base>` and
+   `eligible_base` only from the output of this command, never from another read:
+
+   ```bash
+   gh pr view <N> --repo <repo> --json baseRefName --jq '.baseRefName | if test("^-|[\\x22\\x27\\x60$&|;<>(){}!#]") then "refused base name" else . end'
+   ```
+
+   If it prints `refused base name`, exits nonzero, or does not print exactly
+   one nonempty line, put no base name in any command and move that PR to SKIP
+   with reason "base branch name refused or unreadable" (under `--unattended`,
+   `needs-human: base branch name refused or unreadable`), then continue with
+   the other PRs. The merge guard refuses the same characters. The rule is
+   applied in step 4b, at the start of Wave 2A and in Wave 3 step 2.
 4a. **Aged slot (all-open discovery only).** Skip this step when `--prs`,
     `--no-aged-slot` or `--sort oldest` was given (`--sort oldest` already starts
     from the longest-open PRs). Step 4 fetches only the newest `<limit>` PRs, so
@@ -472,12 +502,11 @@ END {
     | Any other `awk` output, including empty or multi-line output | SKIP `needs-human: eligibility unreadable` |
 
     Do not read the diff files yourself. Show the result in a column of the
-    manifest table. For each eligible PR, also run
-    `gh pr view <N> --repo <repo> --json baseRefName --jq .baseRefName` and
-    record its output as `eligible_base`; if it exits nonzero or does not print
-    exactly one nonempty line, SKIP `needs-human: eligibility unreadable`. The
+    manifest table. For each eligible PR, also run the **Base name rule**
+    command from step 4 and record its output as `eligible_base`; a PR that
+    fails the rule gets the SKIP it names. The
     **Pre-merge re-check** compares against `eligible_base` and `fetched_sha`.
-    A PR that fails this read does not count toward `<limit>`. The manifest
+    A PR that fails this rule does not count toward `<limit>`. The manifest
     table in step 6 lists only the PRs checked in sub-step 2; Blocked PRs and
     PRs not reached appear only in the terminal summary.
 5. If 0 PRs found, report Done with "No open PRs to triage" and stop.
@@ -704,17 +733,21 @@ sub-wave. Never overlap buckets.
 Under `--unattended`, every stop, gate and prompt below resolves as **Unattended
 mode** describes; the merge itself follows the `--auto-merge` path.
 
+**Read the base name first.** Run the **Base name rule** command (Wave 0 step 4)
+for every GREEN PR and drop each PR that fails it to SKIP. `<base>` below is the
+output for the first GREEN PR that remains. If none remains, skip the rest of 2A.
+
 **0. Plan a conflict-minimizing merge order (local, no writes to any remote).**
 Merging green PRs in arbitrary order lets an early merge knock a later,
 otherwise-clean PR into conflict, which then costs a rebase, a gate re-run, and
 often a second rebase when the next sibling lands. Simulate the batch first:
 
 ```bash
-git fetch origin <base> && for n in <green PRs>; do git fetch origin pull/$n/head:refs/pr-sim/$n; done
+git fetch origin <base> && for n in <green PRs>; do git fetch origin pull/$n/head:refs/pr-sim/<run-id>/$n; done
 sim=$(git rev-parse origin/<base>)
 # For each PR, smallest diff first (gh pr view <N> --json additions,deletions):
-if tree=$(git merge-tree --write-tree "$sim" refs/pr-sim/<N>); then
-  sim=$(git commit-tree "$tree" -p "$sim" -p refs/pr-sim/<N> -m sim)   # clean → keep in order
+if tree=$(git merge-tree --write-tree "$sim" refs/pr-sim/<run-id>/<N>); then
+  sim=$(git commit-tree "$tree" -p "$sim" -p refs/pr-sim/<run-id>/<N> -m sim)   # clean → keep in order
 else
   : # conflicts with the batch so far → move <N> to the END of the order
 fi
@@ -725,34 +758,63 @@ conflicts in simulation is still attempted last (its conflict may be with a PR
 the operator later declines), and goes to BLOCKED by step 1 if it really does
 conflict. Show the planned order and the simulated conflicts in the merge
 confirm. Requires git ≥ 2.38 (`merge-tree --write-tree`), enforced by Wave 0
-preflight. Keep the `refs/pr-sim/*` refs until the merge loop below has
-finished, because step 1 reuses `refs/pr-sim/<N>` to classify conflicts. Delete
+preflight. Keep the `refs/pr-sim/<run-id>/*` refs until the merge loop below has
+finished, because step 1 reuses `refs/pr-sim/<run-id>/<N>` to classify conflicts. Delete
 them only when the merge loop has ended for good: after the last PR in the order
 has been handled (merged, skipped or moved to BLOCKED), or when the run ends
 while the loop is stopped and not resumed:
-`git for-each-ref --format='delete %(refname)' refs/pr-sim/ | git update-ref --stdin`.
+`git for-each-ref --format='delete %(refname)' refs/pr-sim/<run-id>/ | git update-ref --stdin`.
 
 **Before the first merge**, check that the base branch is green:
-`gh pr view <first-N> --json baseRefName,baseRefOid` to get `<base>` and
-`<base_sha>`, then `gh api repos/{owner}/{repo}/commits/<base_sha>/check-runs`.
+run
+`gh api repos/{owner}/{repo}/git/ref/heads/<base> --jq .object.sha` to get its
+current tip `<base_sha>` (not `baseRefOid`, which can be an older commit), then
+`gh api repos/{owner}/{repo}/commits/<base_sha>/check-runs`.
 Also read
 `gh api repos/{owner}/{repo}/commits/<base_sha>/status --jq '{state, total_count}'`.
-If either API read fails, stop the merge loop with the error text; do not merge.
+If any of these reads fails, stop the merge loop with the error text; do not merge.
 Record the sum of check runs `total_count` and status `total_count` as
-`base_check_count`. Initialize `merged_paths` to an empty set before the loop.
+`base_check_count`. That value and `validated_base_sha` belong to one base name:
+everywhere in this skill they mean the values for the current `<base>`, never
+those of another base. `base_check_count` is the last nonzero sum read for that
+base in this run, by any step, and is 0 only if every such read gave 0.
+Initialize `merged_paths` to an empty set before the first
+such check in the run; a repeat of this check keeps it.
 When status `total_count` is above 0, treat `state` of `failure` or `error` as
 failing and `pending` as pending in the rule below. Ignore status `state` when
 its `total_count` is 0.
 - `base_check_count` is 0: the base has no check runs or commit statuses, so the
   repo has no CI on this branch. Treat the base as green and proceed. Do not wait
-  for checks to appear. Record once in the terminal summary: "base treated as
+  for checks to appear. Record once per base in the terminal summary: "base treated as
   green: no check runs or commit statuses at <base_sha7>". Do not repeat this
   note after each merge.
+- The sum is 0 but `base_check_count` is above 0: CI has not registered this tip
+  yet. Treat the base as pending in the rule below, unless **Confirmed no CI
+  run** applies.
 - Otherwise, if any required workflow on `<base_sha>` is failing or still
   pending, or the combined status is failing or pending by the rule above,
   **stop the merge loop** and report: "Base branch <base> is red or
   pending at <base_sha7>; not merging until it is green." Resume only after the
   operator confirms the base is clean.
+
+**Confirmed no CI run.** Some tips never get checks, for example after a
+docs-only merge with path-filtered CI. When this check is repeated on a resume
+or in Wave 3 step 2, and the sum is 0 while `base_check_count` is above 0, ask
+the operator before stopping:
+`"<base> is at <base_sha> with no check runs or commit statuses. Confirm that this exact commit will get no CI run? (y/n)"`
+On yes, read the tip and both endpoints again. If the tip is still `<base_sha>`
+and the sum is still 0, treat the base as green, keep `base_check_count`, and
+add the SHA to terminal Note 5 as confirmed by the operator. If either changed,
+repeat this check. On any other answer, no answer or a failed read, stop the
+merge loop. A confirmation holds for the rest of the run, for that base and SHA
+only, while the sum stays 0. It never covers a tip that has any check run or
+commit status. `--auto-merge` never answers this question, and `--unattended`
+never asks it.
+
+When the base is green or treated as green, record `<base_sha>` as
+`validated_base_sha`. The merge guard merges only while this is still the base
+tip. Set it only from a base check that passed, never from a plain read of the
+current tip.
 
 For each GREEN PR in that order, **sequentially** (never parallel):
 
@@ -767,8 +829,8 @@ For each GREEN PR in that order, **sequentially** (never parallel):
      review; the new commits are unreviewed. To proceed safely, re-triage."
      **Gate:** if the operator explicitly names the new SHA and approves merging
      it unreviewed, refresh the local ref with
-     `git fetch origin +pull/<N>/head:refs/pr-sim/<N>` and read `headRefOid`
-     again. Require both it and `git rev-parse refs/pr-sim/<N>` to equal the
+     `git fetch origin +pull/<N>/head:refs/pr-sim/<run-id>/<N>` and read `headRefOid`
+     again. Require both it and `git rev-parse refs/pr-sim/<run-id>/<N>` to equal the
      approved `<new_sha>`; on failure or another move, SKIP. On success set
      `fetched_sha` to `<new_sha>` and continue to step 1a, not directly to merge.
      Keep "merged unreviewed SHA <new_sha7>" for the terminal summary if merged.
@@ -785,7 +847,7 @@ For each GREEN PR in that order, **sequentially** (never parallel):
      after 3 min; re-run pr-triage to retry."
    - Not mergeable (`CONFLICTING`) — classify the conflict before routing:
      To discover which paths conflict, run:
-     `git merge-tree --write-tree --name-only origin/<base> refs/pr-sim/<N>`
+     `git merge-tree --write-tree --name-only origin/<base> refs/pr-sim/<run-id>/<N>`
      This exits 1 on conflict and prints the tree OID on the first line followed
      by one conflicted path per line, up to the first blank line.
      - **Lockfile or generated-file conflict only** (every conflicted path matches
@@ -888,7 +950,7 @@ For each GREEN PR in that order, **sequentially** (never parallel):
    generated baseline, a snapshot) or a file a sibling merged earlier in this
    run. Such a PR needs a CI run on the current base before it merges.
    1. List the PR's changed paths:
-      `git diff --name-only origin/<base>...refs/pr-sim/<N>`.
+      `git diff --name-only origin/<base>...refs/pr-sim/<run-id>/<N>`.
    2. A path is a **ratchet or baseline path** if either row below matches:
 
       | Source | Matches when |
@@ -902,7 +964,7 @@ For each GREEN PR in that order, **sequentially** (never parallel):
       the branch. Record "#<N> touches <matched paths>; no CI in repo, merged
       without a fresh-base run" in the terminal summary only if merged.
       Under `--unattended`, go to sub-step 5 instead of step 2 here.
-      Otherwise, if `git merge-base --is-ancestor origin/<base> refs/pr-sim/<N>` exits 0,
+      Otherwise, if `git merge-base --is-ancestor origin/<base> refs/pr-sim/<run-id>/<N>` exits 0,
       the branch already contains the current base: skip to sub-step 5.
       Otherwise the branch must be updated.
    4. Update the branch with `gh pr update-branch <N>` only after the gate below.
@@ -932,8 +994,8 @@ For each GREEN PR in that order, **sequentially** (never parallel):
       Require exactly two parents in order: `<fetched_sha>` then
       `expected_base_sha`, and require the tree to equal
       `expected_tree`. Refresh the local ref with
-      `git fetch origin +pull/<N>/head:refs/pr-sim/<N>` and require
-      `git rev-parse refs/pr-sim/<N>` to equal `new_head` too. Only when all
+      `git fetch origin +pull/<N>/head:refs/pr-sim/<run-id>/<N>` and require
+      `git rev-parse refs/pr-sim/<run-id>/<N>` to equal `new_head` too. Only when all
       checks succeed, set `fetched_sha` to `new_head`, then re-run step 1a once
       using fresh reads so the scan includes the new commit message. Discard
       prior step 1a decisions and regenerate any message or PR body files from
@@ -975,7 +1037,7 @@ For each GREEN PR in that order, **sequentially** (never parallel):
         error text; never merge on an unreadable result.
 1c. **CI-on-current-base guard.** Even when step 1b did not trigger a branch update (the PR touched no ratchet/baseline paths and no sibling merged earlier), the PR's CI may have run against a base that has since moved — exactly the failure mode in issue #5079. Guard against this for every PR regardless of which paths it touches.
    - Fetch the latest base tip: `git fetch origin <base> && base_tip=$(git rev-parse origin/<base>)`.
-   - Find the base commit the PR was actually tested against: `ci_base=$(git merge-base refs/pr-sim/<N> origin/<base>)`.
+   - Find the base commit the PR was actually tested against: `ci_base=$(git merge-base refs/pr-sim/<run-id>/<N> origin/<base>)`.
    - If `ci_base == base_tip`: the PR's CI ran against the current base; proceed to step 2.
    - If `ci_base != base_tip`: the last CI run predates the current tip of `origin/<base>` by at least one commit. **Do not merge.**
      - Report: "CI for #<N> ran against <ci_base7> but origin/<base> is now at <base_tip7> — the green check is stale (<age> commits behind)." where `<age>` is `git rev-list --count <ci_base>..<base_tip>`.
@@ -992,26 +1054,76 @@ For each GREEN PR in that order, **sequentially** (never parallel):
    individually, since they were reviewed on a cheaper model.
 3. Under `--unattended`, run the **Pre-merge re-check** (Unattended mode)
    first; merge only when it gives "Run the merge command".
-   Merge: `gh pr merge <N> --merge --delete-branch --match-head-commit <fetched_sha>`
-   (Use `--merge` not `--squash` unless the PR is single-commit; respect repo's
-   merge strategy if detectable from `gh api repos/{owner}/{repo}` settings.)
+   Merge through the guard, with `<guard>` from Wave 0 step 2b:
+
+   ```bash
+   python3 "<guard>" --repo <repo> --pr <N> --head-sha <fetched_sha> --base '<base>' --base-sha <validated_base_sha> --strategy merge
+   ```
+
+   (Use `--strategy merge` not `squash` unless the PR is single-commit; respect
+   repo's merge strategy if detectable from `gh api repos/{owner}/{repo}` settings.)
    When step 1a rewrote the message, run the `gh pr edit` from step 1a first if
-   it applies, then merge with the explicit subject and body file:
-   `gh pr merge <N> --squash --subject "$(cat <run-dir>/merge-subject-<N>.txt)" --body-file <run-dir>/merge-body-<N>.md --delete-branch --match-head-commit <fetched_sha>`
-   Use `--merge` in place of `--squash` in that same command, keeping the explicit
+   it applies, then use `--strategy squash` and add
+   `--subject-file <run-dir>/merge-subject-<N>.txt --body-file <run-dir>/merge-body-<N>.md`.
+   Use `--strategy merge` in that same command, keeping the explicit
    subject and body file, when squash is disabled and no commit message holds a
    closing reference to a partial issue, or when no such commit reference exists
    and the repo strategy calls for merge commits.
-   If `gh pr merge` exits nonzero, move the PR to BLOCKED with the error text
-   and note any PR body edit already made in the terminal summary. Do not run
-   step 4 for a failed merge; continue to the next PR.
-   **`--match-head-commit` is the last-resort guard against merge races.** If a
-   concurrent pr-triage run (or any other actor) merges this PR or pushes new
-   commits between step 1's state check and this merge call, GitHub will reject
-   the merge because the head SHA no longer matches `<fetched_sha>`. This
-   eliminates the risk of landing an unreviewed commit. The TOCTOU window between
-   step 1 and this call is accepted as irreducible without repo-side locking;
-   `--match-head-commit` is the hard backstop that makes it safe.
+
+   The guard waits up to 120 s (`--wait`) for the lock on `<repo>`, re-checks
+   that the PR is open at `<fetched_sha>` and targets `<base>`, and that the
+   `<base>` tip is `<validated_base_sha>`. It then runs
+   `gh pr merge --delete-branch --match-head-commit <fetched_sha>` and reads the
+   PR back. GitHub still refuses the merge if the head moves after the re-check.
+
+   - Run it with a `bash` timeout of 600000 ms, so the tool does not kill it.
+     Raise `--wait` only in a script that has no such limit.
+   - One guard call per merge. Do every CI wait before or after the call, never
+     while a lock is held.
+   - A generated script calls this same command and branches on its exit code.
+     It never retries exit 76 with the same values or fills in
+     `--head-sha` or `--base-sha` from a fresh read: both must come from the
+     checks above.
+   - Never delete the lock files. The kernel frees a lock when its holder dies.
+
+   | Guard exit | Meaning | Do |
+   |------------|---------|----|
+   | 0 | Merged, confirmed from GitHub, even if `gh` printed an error | Step 4 |
+   | 75 | Another merge into this repo held the lock for the whole wait; not merged | SKIP with reason "merge lock busy for <wait> s; re-run pr-triage to retry"; continue to the next PR |
+   | 76 | PR state, head, base branch or base tip changed since it was checked; not merged | Go back through the checks, as below |
+   | 77 or 137, any other code above 128 except 129, 130 and 143, or the guard was killed or gave no exit code | The merge may have happened: `gh` can finish it after the guard is killed (137 is SIGKILL) | Read `gh pr view <N> --json state,mergeCommit`. `MERGED`: treat as exit 0. Anything else: BLOCKED with reason "merge outcome not confirmed; check the PR before retrying"; continue to the next PR |
+   | 64, 69 or 70 | The guard rejected its input or could not run; not merged | Stop the merge loop with the error text. Never fall back to a direct merge |
+   | Any other, including 74, 129, 130 and 143 | A read or the merge failed, or a signal stopped the guard before the merge command; not merged. A `gh` exit code equal to one of the guard's own codes (64, 69, 70, 74 to 77) is reported as 1 | BLOCKED with the error text; continue to the next PR |
+
+   **After exit 76**, repeat the base check from "Before the first merge" on
+   the current tip of `<base>`, with its stop rules, except that a pending base
+   is polled before the loop stops. If the check passes, set
+   `base_check_count` and `validated_base_sha` from it and restart this PR at
+   step 1, including the step 2 confirm where one applies. Step 1 handles a
+   closed PR or a moved head. If the PR now targets a branch other than
+   `<base>`, SKIP with reason "base branch is <actual>, not <base>" without
+   polling. Every exit 76, and every tip move seen by the poll below, uses one
+   restart. Allow at most two restarts per PR per run; a third such event means
+   SKIP with reason
+   "PR or base kept changing before merge; re-run pr-triage to retry".
+
+   **Pending base poll.** When another run's merge moved the base, CI on the new
+   tip is normally still running. Poll with the intervals and the two attempt
+   limits of step 1b sub-step 5, counting check runs and commit statuses on the
+   tip as its listed checks. The guard has already exited, so no lock is held;
+   never run this poll inside a guard call or while any lock is held. On each
+   attempt read the tip of `<base>` again, then both check endpoints for it:
+   - The tip moved: stop polling the old tip. If a restart is left, use it and
+     repeat the base check on the new tip, with fresh poll limits. Otherwise
+     SKIP as above and continue to the next PR.
+   - Failing: stop the merge loop at once, even if other checks are pending.
+   - Green: the base check has passed; continue as above.
+   - Still pending or with no checks listed at the limit, or a read fails: stop
+     the merge loop under the rules of "Before the first merge".
+
+   Under `--unattended`, every SKIP and BLOCKED in this step is written as SKIP
+   `needs-human: <reason>`. On any outcome but a merge, note any PR body edit
+   already made in the terminal summary, and do not run step 4.
 4. **After each merge**, add the PR's changed paths from step 1b sub-step 1
    to `merged_paths`. Then verify the base branch CI before proceeding:
    First, obtain and record `new_base_sha`:
@@ -1032,19 +1144,28 @@ For each GREEN PR in that order, **sequentially** (never parallel):
      If it is still 0 at the limit, **stop the merge loop** and inform the
      operator: "No check runs or commit statuses appeared on <base> at
      <new_base_sha7> after merging #<N>; not merging further until CI reports."
-     Resume only after the operator confirms CI has reported on the base.
+     Resume only after the operator confirms that CI has reported on the base
+     or will not run for this commit.
    - Otherwise, if any required workflow is failing or still pending on the new
      base SHA, or the combined status is failing or pending by the rule above,
      **stop the merge loop** and inform the operator: "Base branch
      <base> is red or pending at <new_base_sha7> after merging #<N>; not merging
      further until it is green." Resume only after the operator confirms the
      base is clean.
-   After a green result, set `base_check_count` to `new_base_check_count` before
-   proceeding to the next PR.
+   After a green result, set `base_check_count` to `new_base_check_count` and
+   `validated_base_sha` to `<new_base_sha>` before proceeding to the next PR.
 
-Whenever the merge loop stops, retain PRs not yet attempted for a possible
-resume. If the run ends without resuming, list them as not attempted in the
-terminal summary; do not silently count them as merged, SKIPped or BLOCKED.
+Whenever the merge loop stops, retain the PRs not yet merged, SKIPped or BLOCKED
+for a possible resume. If the run ends without resuming, list them as not
+attempted or not finished in the terminal summary; do not silently count them as merged,
+SKIPped or BLOCKED.
+
+**Every resume, whatever stopped the loop**, first repeats the "Before the first
+merge" base check on the current tip of `<base>`, with its stop rules, and sets
+`base_check_count` and `validated_base_sha` from it. An operator's confirmation
+never replaces this check; the only one it accepts is the answer to its own
+**Confirmed no CI run** question. Only when it passes, continue at step 1 with the
+first retained PR. An `--unattended` run never resumes.
 
 #### 2B — Fix Blocked PRs
 
@@ -1202,7 +1323,20 @@ If any fixes were pushed in Wave 2B AND `--skip-fix` is not set:
 
 1. For each pushed fix, dispatch `/review <pr-url>` (single agent, not parallel —
    there are typically 1-2 fixed PRs).
-2. If the re-review returns GREEN, inform operator and offer to merge.
+2. If the re-review returns GREEN, inform operator and offer to merge. An
+   accepted merge runs these in order:
+   1. Set `fetched_sha` to the re-reviewed head. Set `<base>` with the **Base
+      name rule** (Wave 0 step 4); a PR that fails it is SKIP.
+   2. Repeat the "Before the first merge" base check, with its stop rules.
+   3. Run `git fetch origin +pull/<N>/head:refs/pr-sim/<run-id>/<N>` and require
+      `git rev-parse refs/pr-sim/<run-id>/<N>` to equal `fetched_sha`. If either command
+      fails, do not merge: BLOCKED with the error text. If the SHAs differ, do
+      not merge: SKIP with reason "head moved after re-review (<old_sha7> →
+      <new_sha7>); re-triage needed".
+   4. Run Wave 2A steps 1 to 4, merge guard included.
+   5. When this merge attempt is over (merged and step 4 finished, SKIP, BLOCKED,
+      declined, or stopped and not resumed), delete the ref:
+      `git update-ref -d refs/pr-sim/<run-id>/<N>`.
 3. If still BLOCKED, report findings and stop — do not loop.
 
 **Aged PR status (every run that marked a PR aged, with or without Wave 3).**
@@ -1332,15 +1466,17 @@ Notes:
 2. PR body edits: <PR, yes/no; include edits already made when a merge failed>.
 3. Branch updates: <PR, base and base SHA, or none>.
 4. Merges without a fresh-base run: <PR and matched paths, or none>.
-5. Base treated as green with zero check runs and commit statuses: <base SHA, or none>.
+5. Base treated as green with zero check runs and commit statuses: <base and base SHA, plus "operator confirmed no CI run" where that applies, or none>.
 6. Merged unreviewed SHA: <PR and approved SHA, or none>.
-7. PRs not attempted after a stopped merge loop: <PRs and stop reason, or none>.
+7. PRs not attempted or not finished after a stopped merge loop: <PRs and stop reason, or none>.
+8. Another pr-triage session may have been running: <session id, or none>.
 
 Session closed <N> of <M> PRs. Pre-filter: <on: X light, Y deferred | off: reason>.
 ```
 
 Under `--unattended`, report this instead, compact enough to send as one chat
-message, followed by the Notes above when any is not none, and by the Notes
+message, followed by the Notes above when any is not none (another session
+seen in Wave 0 step 2a is only a Note, never a reason to stop), and by the Notes
 `review memory not written: <reason>` and `open PR list may be truncated at
 1000` when they apply:
 
