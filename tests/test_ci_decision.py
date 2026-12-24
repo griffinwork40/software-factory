@@ -12,7 +12,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'skills/pr-triage/scripts/ci_deci
 spec = importlib.util.spec_from_file_location('ci_decision', SCRIPT)
 ci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci)
-HEAD, BASE = 'a' * 40, 'b' * 40
+HEAD, BASE, OLD = 'a' * 40, 'b' * 40, 'c' * 40
 PR = ['--pr', '7', '--head', HEAD]
 TIP = ['--base', BASE]
 
@@ -24,8 +24,13 @@ def evidence(sha, *results, status=None):
             dict(sha=sha, state=status or 'pending', total_count=int(bool(status)))]
 
 
-def meta(head=HEAD, base=BASE):
-    return dict(number=7, state='open', head=dict(sha=head), base=dict(sha=base))
+def meta(head=HEAD, base=OLD, ref='main'):
+    # GitHub can leave base.sha at an older commit while the branch moves on.
+    return dict(number=7, state='open', head=dict(sha=head), base=dict(sha=base, ref=ref))
+
+
+def tip(sha=BASE, ref='main', kind='commit'):
+    return dict(ref='refs/heads/' + ref, object=dict(type=kind, sha=sha))
 
 
 class Decisions(unittest.TestCase):
@@ -55,13 +60,27 @@ class Decisions(unittest.TestCase):
 
     def test_base_first(self):
         for result, expected in [(None, 'DEFER_BASE_CI'), ('failure', 'BLOCKED_BASE')]:
-            self.assertEqual(self.classify(PR + TIP, evidence(BASE, result) + [meta()]), expected)
+            self.assertEqual(self.classify(PR + TIP, evidence(BASE, result) + [meta(), tip()]),
+                             expected)
 
     def test_changed_refs(self):
         both = evidence(BASE, 'success') + evidence(HEAD, 'success')
-        for pr, expected in [(meta(), 'CLEAR'), (meta(base=HEAD), 'BASE_MOVED'),
-                             (meta(head=BASE), 'REVIEW_REQUIRED')]:
-            self.assertEqual(self.classify(PR + TIP, both + [pr]), expected)
+        for last, expected in [([meta(base=BASE), tip(sha=OLD)], 'BASE_MOVED'),
+                               ([meta(head=BASE)], 'REVIEW_REQUIRED')]:
+            self.assertEqual(self.classify(PR + TIP, both + last), expected)
+
+    def test_pr_behind_unmoved_base_is_clear(self):
+        both = evidence(BASE, 'success') + evidence(HEAD, 'success')
+        self.assertEqual(self.classify(PR + TIP, both + [meta(base=OLD), tip()]), 'CLEAR')
+
+    def test_malformed_base_ref_fails_closed(self):
+        both = evidence(BASE, 'success') + evidence(HEAD, 'success')
+        for last in [[meta(), {}], [meta(), OSError()], [meta(), tip(sha=None)],
+                     [meta(), tip(sha='b' * 7)], [meta(), tip(ref='other')],
+                     [meta(), tip(kind='tag')], [meta(), dict(ref='refs/heads/main', object=None)],
+                     [meta(ref=None), tip()], [meta(ref=''), tip(ref='')]]:
+            with self.subTest(last=last):
+                self.assertEqual(self.classify(PR + TIP, both + last), 'BLOCKED_UNKNOWN')
 
     def test_failure_over_pending(self):
         for rows in [evidence(HEAD, 'failure', None), evidence(HEAD, None, status='error')]:
@@ -92,10 +111,13 @@ class Decisions(unittest.TestCase):
 
     def test_only_get_requests(self):
         replies = [subprocess.CompletedProcess([], 0, json.dumps(row))
-                   for row in evidence(HEAD, 'success') + [meta()]]
+                   for row in evidence(BASE, 'success') + evidence(HEAD, 'success') +
+                   [meta(ref='release/a#b%c'), tip(ref='release/a#b%c')]]
         with patch.object(subprocess, 'run', side_effect=replies) as gh, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(ci.main(['--repo', 'o/r'] + PR), 0)
-        self.assertEqual(gh.call_count, 3)
+            self.assertEqual(ci.main(['--repo', 'o/r'] + PR + TIP), 0)
+        self.assertEqual(gh.call_count, 6)
         for call in gh.call_args_list:
             self.assertEqual(call[0][0][:4], ['gh', 'api', '--method', 'GET'])
             self.assertTrue(call[0][0][4].startswith('repos/o/r/'))
+        # The live tip is read last, with the branch name escaped.
+        self.assertEqual(gh.call_args[0][0][4], 'repos/o/r/git/ref/heads/release/a%23b%25c')

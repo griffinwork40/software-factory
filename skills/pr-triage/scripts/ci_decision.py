@@ -3,6 +3,7 @@ import argparse
 import json
 import re
 import subprocess
+from urllib.parse import quote
 
 
 def get(path):
@@ -77,6 +78,17 @@ def observe(repo, sha, side, wait, allow_empty=False):
     return 'CLEAR', side + ' observed checks passed'
 
 
+def live_tip(repo, branch):
+    if not isinstance(branch, str) or not branch:
+        raise ValueError('invalid base branch')
+    data = get(f"repos/{repo}/git/ref/heads/{quote(branch, safe='/')}")
+    sha = data['object']['sha']
+    if (data['ref'] != 'refs/heads/' + branch or data['object']['type'] != 'commit' or
+            not re.fullmatch('[0-9a-f]{40}', sha)):
+        raise ValueError('invalid base ref')
+    return sha
+
+
 def decide(args):
     if args.base:
         result = observe(args.repo, args.base, 'BASE', args.wait_ci, args.allow_empty_base)
@@ -90,8 +102,9 @@ def decide(args):
         return 'BLOCKED_UNKNOWN', 'PR not open or mismatched'
     if pr['head']['sha'] != args.head:
         return 'REVIEW_REQUIRED', 'PR head changed'
-    if args.base and pr['base']['sha'] != args.base:
-        return 'BASE_MOVED', 'PR base changed'
+    # Not pr['base']['sha']: it can be an older commit while the branch moves on.
+    if args.base and live_tip(args.repo, pr['base']['ref']) != args.base:
+        return 'BASE_MOVED', 'base branch tip is not --base'
     return result
 
 

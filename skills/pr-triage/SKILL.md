@@ -101,7 +101,9 @@ decision use the shared helper in addition to existing evidence checks
 
 It prints one JSON object `{decision, reason, head, base, pr, repo}`. It checks
 the head only unless `--base` is given; with both, the base is checked first. It
-reads PR metadata and the check runs and commit statuses of the exact SHA. It
+reads PR metadata, the live tip of the PR's base branch (when `--base` is given
+with `--pr`) and the check runs and commit statuses of the exact SHA. It does not
+check that the PR contains that tip; Wave 2A step 1c does. It
 never sleeps and never mutates. Pass `--wait-ci` to it only when the run has
 `--wait-ci`. Pass `--allow-empty-base` only when the base rule "the repo has no
 CI on this branch" (`base_check_count` is 0) already holds; never for a head. A
@@ -1023,7 +1025,7 @@ For each GREEN PR in that order, **sequentially** (never parallel):
       | Repo docs | The path is listed under `linguist-generated` in `.gitattributes`, or AFK.md, CLAUDE.md or CONTRIBUTING names it (or a directory or glob containing it) as generated, ratchet or baseline content, or as the output of a documented regenerate or baseline-update command (the same search Wave 2B uses). |
       | This run | The path is in `merged_paths`, the set of paths changed by PRs merged earlier in this run (step 4 records it; empty before the first merge). |
 
-      If no path matches, go to step 2. Under `--unattended`, go to sub-step 5
+      If no path matches, go to step 1c. Under `--unattended`, go to sub-step 5
       instead, so every PR passes the head CI poll (eligibility rule 6).
    3. First, if `base_check_count` is 0, go directly to step 2 without updating
       the branch. Record "#<N> touches <matched paths>; no CI in repo, merged
