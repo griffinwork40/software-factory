@@ -106,7 +106,7 @@ Cross-check: every finding's `ref:<sha>` should equal `reviewed_sha`; a mismatch
 Write to the ledger: `reviewed_sha`, the verbatim `Decision:` line, and one row per finding. Reading the diff yourself and noting observations is not this step. If /review cannot run, the round is BLOCKED, never self-reviewed.
 
 #### 1c. CI state
-`gh pr checks <pr> --json name,bucket,link`. If any bucket is `pending`, wait (`wait_for` command, polling until no `pending` remains, ≤10 min per call, ≤30 min total). Failed required checks count as blocking items with source `ci:<name>`.
+Classify the head with the shared helper, always with `--wait-ci` (/land stays synchronous): `python3 "${PLUGIN_ROOT}/skills/pr-triage/scripts/ci_decision.py" --repo <owner/repo> --pr <pr> --head <reviewed_sha> --wait-ci`. `CLEAR` continues; `WAIT_HEAD_CI` runs the wait below then classifies again; `FIX_REQUIRED` gives blocking items; `REVIEW_REQUIRED` restarts the round; `BLOCKED_UNKNOWN` or a nonzero exit is BLOCKED. `CLEAR` is not merge permission: Phase 2 still applies. For per-check sources, `gh pr checks <pr> --json name,bucket,link`. If any bucket is `pending`, wait (`wait_for` command, polling until no `pending` remains, ≤10 min per call, ≤30 min total). Failed required checks count as blocking items with source `ci:<name>`.
 
 #### 1d. Decide
 - `MERGE` and no failing checks → Phase 2.
