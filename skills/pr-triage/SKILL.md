@@ -1,11 +1,11 @@
 ---
 name: pr-triage
 description: "Batch-review open PRs in parallel, triage into merge/fix/follow-up buckets, then execute each bucket with per-action human gates on every irreversible operation. Parallel reviews in worktrees compress wall-clock; sequential human-gated merges and diff-only fixes keep blast radius bounded."
-argument-hint: "[--prs <N,N,...>] [--limit <N>] [--repo <owner/repo>] [--auto-merge] [--skip-fix] [--prefilter | --no-prefilter] [--sort oldest|newest] [--no-aged-slot] [--release] [--unattended] [--max-lines <N>] [--guard-paths <glob,glob,...>]"
+argument-hint: "[--prs <N,N,...>] [--limit <N>] [--repo <owner/repo>] [--auto-merge] [--skip-fix] [--prefilter | --no-prefilter] [--sort oldest|newest] [--no-aged-slot] [--release] [--unattended] [--max-lines <N>] [--guard-paths <glob,glob,...>] [--wait-ci]"
 category: "Build & ship"
 when-to-use: "When 2+ PRs are open and you want to review, triage, merge, and fix them in a single session. Triggers on 'triage PRs', 'review open PRs', 'batch review', 'clear the PR queue'."
 skills: [review, fix-pr, contract]
-flags: [--auto-merge, --skip-fix, --prs, --limit, --repo, --prefilter, --no-prefilter, --sort, --no-aged-slot, --release, --unattended, --max-lines, --guard-paths]
+flags: [--auto-merge, --skip-fix, --prs, --limit, --repo, --prefilter, --no-prefilter, --sort, --no-aged-slot, --release, --unattended, --max-lines, --guard-paths, --wait-ci]
 max_tool_use_iterations: 100
 failure_modes:
   - RATE_LIMIT_429: "Dispatching 5+ review agents in one wave triggers Anthropic 429 rate limits. Mitigation: cap at 5 concurrent; larger batches run in waves of 5."
@@ -72,6 +72,7 @@ Parse these from `$ARGUMENTS`:
 | `--limit N` | 10 | Max PRs to fetch when using all-open discovery. Under `--unattended`, every open PR is fetched and `N` is the most PRs taken forward to review, counted after the Wave 0 step 4b filters |
 | `--repo owner/repo` | (cwd git remote) | Target repository |
 | `--auto-merge` | off | Skip human gate for merge of green PRs (still sequential + CI-gated) |
+| `--wait-ci` | off | Opt into the existing bounded CI waits (step 1b sub-step 5 poll, step 1c poll, **Pending base poll**, post-merge base poll). Without it every batch run, including `--unattended`, is nonblocking: pending CI is deferred, never waited on. See **Nonblocking CI decisions** |
 | `--skip-fix` | off | Skip Wave 3 fix phase; just triage and merge |
 | `--prefilter` | on for public repos | Force the Wave 0.5 Jev pre-filter on, including for private repos |
 | `--no-prefilter` | off | Skip Wave 0.5; every PR gets a full review |
@@ -87,6 +88,68 @@ existed: it never merges without the existing human gates (or the existing
 `--auto-merge` opt-in). `--max-lines` and `--guard-paths` only tune
 `--unattended`, and preflight refuses them without it.
 
+## Nonblocking CI decisions
+
+This section overrides all later CI wait, poll and pending stop instructions,
+including the unattended route table. Keep all non-CI gates. For each CI
+decision use the shared helper in addition to existing evidence checks
+(`scripts/ci_decision.py` next to this `SKILL.md`; resolve `PLUGIN_ROOT` as for
+`merge_guard.py`):
+
+    python3 "${PLUGIN_ROOT}/skills/pr-triage/scripts/ci_decision.py" --repo <owner/repo> --pr <N> --head <full head SHA> [--base <full base SHA>] [--wait-ci]
+    python3 "${PLUGIN_ROOT}/skills/pr-triage/scripts/ci_decision.py" --repo <owner/repo> --base <full base SHA>   # base only
+
+It prints one JSON object `{decision, reason, head, base, pr, repo}`. It checks
+the head only unless `--base` is given; with both, the base is checked first. It
+reads PR metadata and the check runs and commit statuses of the exact SHA. It
+never sleeps and never mutates. Pass `--wait-ci` to it only when the run has
+`--wait-ci`. Pass `--allow-empty-base` only when the base rule "the repo has no
+CI on this branch" (`base_check_count` is 0) already holds; never for a head. A
+nonzero exit or unparsable output is BLOCKED_UNKNOWN: fail closed.
+
+| Decision | Meaning | Action |
+|---|---|---|
+| `CLEAR` | Observed CI on these SHAs is green | Continue to the next gate. Not merge permission: every other gate still applies |
+| `DEFER_HEAD_CI` / `DEFER_BASE_CI` | CI pending, or no checks yet (empty defers) | DEFERRED `<reason>`; continue with independent PRs |
+| `WAIT_HEAD_CI` / `WAIT_BASE_CI` | Pending, `--wait-ci` given | Run the existing bounded poll for that step, then call the helper again |
+| `FIX_REQUIRED` | Head CI failed | Blocked `CI failing on head` (2B under the usual rules) |
+| `BLOCKED_BASE` | Base CI failed | Stop merging into that base, as the base rules say |
+| `BLOCKED_UNKNOWN` | Unreadable or unexpected | SKIP `needs-human: <reason>` under `--unattended`, else BLOCKED |
+| `REVIEW_REQUIRED` | Head moved from `--head` | SKIP "head moved; re-triage" (never merge an unreviewed head) |
+| `BASE_MOVED` | Base tip moved from `--base` | Re-read the tip and restart the PR's checks, counting one step 3 restart |
+
+Where it is wired, without `--wait-ci`:
+
+1. **Wave 0 selection, before `--limit`.** A PR whose head is `DEFER_HEAD_CI` is
+   DEFERRED, not reviewed and not counted toward `--limit`, so pending CI
+   never consumes quota. `FIX_REQUIRED` keeps the step 4b `CI failing on head`
+   rule.
+2. **Wave 2A, before step 1b's branch update and before step 2.** Call with
+   `--head <fetched_sha> --base <validated_base_sha>`. Only `CLEAR` proceeds.
+   Never update a branch whose head or base is not `CLEAR`.
+3. **After a branch update** (step 1b sub-step 4 or step 1c): record the new
+   head and DEFER the PR ("branch updated at <sha7>; CI pending"); do not poll.
+   Never update the same PR twice in one run; a later run re-enters it.
+4. **Immediately before the merge guard**, call again with the exact head and
+   base passed to the guard. Only `CLEAR` calls the guard. No optimistic merges.
+5. **Guard exit 76**: call base only on the new tip. `DEFER_BASE_CI` replaces the
+   **Pending base poll**: DEFER the PR and stop merging into that base.
+6. **After each merge**: call base only on `new_base_sha`. `DEFER_BASE_CI` pauses
+   further merges into that base for this run; reviews, fixes, advisory issues
+   and PRs into other bases continue. `BLOCKED_BASE` stops the merge loop as
+   before.
+
+With `--wait-ci`, retain the original selection and bounded polls. Still require
+`CLEAR` before the merge guard. If a wait has no defined budget or expires,
+defer rather than retry indefinitely. Never wait inside the guard. For a base
+with an established no-CI exception, replace combined calls with a base-only
+call with `--allow-empty-base`, a separate head call and fresh base tip check;
+all must pass. A missing head check never gets this exception.
+Every other gate, stop rule and hard constraint is unchanged. Deferred PRs are
+listed in the terminal summary on one `Deferred, <reason>` line per reason with
+the SHA they wait on; the next run re-enters them from Wave 0, where an
+unchanged reviewed head still follows the **Review memory**.
+
 ## Unattended mode
 
 Applies only when `--unattended` is passed. It changes the waves as follows;
@@ -98,7 +161,7 @@ every wave not named here runs unchanged.
 | 0.5 | Skipped entirely, even with `--prefilter`. Print `Pre-filter: off (--unattended)`. No PR is ever on the Light or Deferred route |
 | 1 | Review only eligible PRs, all on the Full route |
 | 1.5 | Print the triage table without the approval prompt, do not wait, on any surface, and continue to 2A with eligible GREEN PRs only. Every SKIP reason from this wave (merged or closed, head moved, review failed) is written as `needs-human: <reason>` |
-| 2A | Behaves as under `--auto-merge` for Full route PRs, except that every PR passes the step 1b sub-step 5 head CI poll and then step 1c before step 2 (rule 6), every PR passes the **Pre-merge re-check** immediately before the step 3 merge command (rule 7), and a PR that would need any step 1a rewrite or `gh pr edit` becomes SKIP `needs-human: closing keyword needs a rewrite`. Every stop, gate or prompt that remains (head moved, base red, pending or unreadable, where a base pending after guard exit 76 first gets the step 3 **Pending base poll**, no CI reported after a merge, a conflict of any kind, a failed read, a failed merge, and any other) becomes SKIP `needs-human: <reason>` for that PR. When the loop itself stops, every PR not yet attempted becomes SKIP `needs-human: merge loop stopped: <reason>`. Lockfile conflicts get no `/fix-pr` dispatch |
+| 2A | Behaves as under `--auto-merge` for Full route PRs, except that every PR passes the step 1b sub-step 5 head CI poll and then step 1c before step 2 (rule 6), every PR passes the **Pre-merge re-check** immediately before the step 3 merge command (rule 7), and a PR that would need any step 1a rewrite or `gh pr edit` becomes SKIP `needs-human: closing keyword needs a rewrite`. Every stop, gate or prompt that remains (head moved, base red, pending or unreadable, where a base pending after guard exit 76 first gets the step 3 **Pending base poll** only under `--wait-ci` and is otherwise deferred, no CI reported after a merge, a conflict of any kind, a failed read, a failed merge, and any other) becomes SKIP `needs-human: <reason>` for that PR. When the loop itself stops, every PR not yet attempted becomes SKIP `needs-human: merge loop stopped: <reason>`. Lockfile conflicts get no `/fix-pr` dispatch |
 | 2B | No comment is posted and no `/fix-pr` is dispatched. Each BLOCKED PR is recorded in the **Review memory** and reported with its top blocking finding |
 | 2C | No batch approval. For each merged PR with at least one non-blocking finding at severity low or above, file one issue holding its non-blocking findings, after the same two dedup searches. On a dedup match, post nothing and note `existing #<n>` in the summary. Advisory-only and nit-only findings are listed in the summary and not filed |
 | 3, 4 | Do not run. No aged status comment is posted |
@@ -116,7 +179,7 @@ means not eligible.
 | 3 | No guarded path | No changed path matches the guarded-path table below or a `--guard-paths` glob |
 | 4 | CI means something for this diff | `evidence.awk` prints exactly one line, and it is `test`, `docs` or `comments`. Any other output, including empty or multi-line output, means not eligible |
 | 5 | Review | Full route review returns `Decision: MERGE` (Wave 1.5 GREEN) |
-| 6 | Head CI | Every PR, whatever paths it touches, passes the Wave 2A step 1b sub-step 5 poll on `fetched_sha`: a nonempty list containing only `pass` or `skipping`, with `headRefOid` re-read and unchanged. It then passes step 1c before step 2, as **Wave 2A route under `--unattended`** describes. Every other outcome is the one that poll's table or step 1c defines, written as SKIP `needs-human: <reason>`. The base branch checks of Wave 2A also apply, unchanged |
+| 6 | Head CI | Without `--wait-ci`, the head must be `CLEAR` under **Nonblocking CI decisions** (pending defers, never waits). With `--wait-ci`, every PR, whatever paths it touches, passes the Wave 2A step 1b sub-step 5 poll on `fetched_sha`: a nonempty list containing only `pass` or `skipping`, with `headRefOid` re-read and unchanged. It then passes step 1c before step 2, as **Wave 2A route under `--unattended`** describes. Every other outcome is the one that poll's table or step 1c defines, written as SKIP `needs-human: <reason>`. The base branch checks of Wave 2A also apply, unchanged |
 | 7 | Unchanged at merge | The **Pre-merge re-check** below passes immediately before the Wave 2A step 3 merge command |
 
 **Pre-merge re-check (rule 7).** Rules 1 to 4 are decided in Wave 0 step 4b,
@@ -369,7 +432,8 @@ END {
    (e.g. `20240101-120000-a1b2c3`) is `<run-id>`, also always written literally.
 4. Fetch open PRs:
    - If `--prs` provided: `gh pr view <N> --json number,title,headRefName,headRefOid,url,author,reviewDecision,statusCheckRollup,isDraft` for each.
-   - Otherwise: `gh pr list --state open --limit <limit> --json number,title,headRefName,headRefOid,url,author,reviewDecision,statusCheckRollup,isDraft,createdAt`.
+   - Otherwise, without `--wait-ci`, use the list command below with `--limit 1000` instead of `<limit>`. Walk in the requested order, classifying heads until `<limit>` nondeferred candidates are found or the list ends. Apply point 1 also to explicit and aged candidates. For unattended runs use step 4b instead.
+   - List command: `gh pr list --state open --limit <limit> --json number,title,headRefName,headRefOid,url,author,reviewDecision,statusCheckRollup,isDraft,createdAt`.
      This returns the most recently opened PRs first. When `--sort oldest`, add
      `--search "sort:created-asc"` to that command so the longest-open PRs are the
      ones fetched. Sorting the default result afterwards is not enough: it only
@@ -467,7 +531,7 @@ END {
        | `ci` | Blocked `CI failing on head`; not reviewed |
        | `nochecks` | Blocked `no checks on head`: no check run and no commit status on the head, so the Wave 2A poll could never pass; not reviewed |
        | `seen` | Blocked `unchanged since review on <third field>`; not reviewed |
-       | `candidate` | Goes to sub-step 2 |
+       | `candidate` | Without `--wait-ci`, classify the head before counting this PR. Only `CLEAR` goes to sub-step 2, otherwise use the decision table and continue the walk. With `--wait-ci` go directly to sub-step 2. |
 
        A Blocked PR never counts toward `<limit>`; only candidates can.
 
@@ -791,6 +855,7 @@ its `total_count` is 0.
 - The sum is 0 but `base_check_count` is above 0: CI has not registered this tip
   yet. Treat the base as pending in the rule below, unless **Confirmed no CI
   run** applies.
+- Without `--wait-ci`, if pending and not failing, DEFER merges into this base and continue independent work. Never solicit confirmation to bypass pending CI.
 - Otherwise, if any required workflow on `<base_sha>` is failing or still
   pending, or the combined status is failing or pending by the rule above,
   **stop the merge loop** and report: "Base branch <base> is red or
@@ -1010,7 +1075,8 @@ For each GREEN PR in that order, **sequentially** (never parallel):
       it still equals `fetched_sha`, SKIP with the verification error rather than
       requesting approval. An approved exception restarts at step 1a once, so
       all message and CI checks use the approved head.
-   5. Poll `gh pr checks <N> --json name,bucket` immediately, then at a fixed
+   5. Without `--wait-ci`, DEFER only if just updated (point 3). Otherwise
+      check the unchanged head once and proceed to 1c only on `CLEAR`. With `--wait-ci`: poll `gh pr checks <N> --json name,bucket` immediately, then at a fixed
       interval under two separate limits. While no check is listed yet, poll
       every 10 s for at most 18 attempts. Once any check is listed, poll every
       30 s for at most 60 further attempts, because a CI run needs longer to
@@ -1035,7 +1101,7 @@ For each GREEN PR in that order, **sequentially** (never parallel):
         <fetched_sha> after 60 attempts" and go to the next PR.
       - Any other error, malformed JSON or unknown bucket: BLOCKED with the
         error text; never merge on an unreadable result.
-1c. **CI-on-current-base guard.** Even when step 1b did not trigger a branch update (the PR touched no ratchet/baseline paths and no sibling merged earlier), the PR's CI may have run against a base that has since moved — exactly the failure mode in issue #5079. Guard against this for every PR regardless of which paths it touches.
+1c. **CI-on-current-base guard.** (Its update and poll follow points 2 and 3 of **Nonblocking CI decisions** without `--wait-ci`.) Even when step 1b did not trigger a branch update (the PR touched no ratchet/baseline paths and no sibling merged earlier), the PR's CI may have run against a base that has since moved — exactly the failure mode in issue #5079. Guard against this for every PR regardless of which paths it touches.
    - Fetch the latest base tip: `git fetch origin <base> && base_tip=$(git rev-parse origin/<base>)`.
    - Find the base commit the PR was actually tested against: `ci_base=$(git merge-base refs/pr-sim/<run-id>/<N> origin/<base>)`.
    - If `ci_base == base_tip`: the PR's CI ran against the current base; proceed to step 2.
@@ -1107,7 +1173,8 @@ For each GREEN PR in that order, **sequentially** (never parallel):
    SKIP with reason
    "PR or base kept changing before merge; re-run pr-triage to retry".
 
-   **Pending base poll.** When another run's merge moved the base, CI on the new
+   **Pending base poll.** Runs only with `--wait-ci`; otherwise point 5 of
+   **Nonblocking CI decisions** applies. When another run's merge moved the base, CI on the new
    tip is normally still running. Poll with the intervals and the two attempt
    limits of step 1b sub-step 5, counting check runs and commit statuses on the
    tip as its listed checks. The guard has already exited, so no lock is held;
@@ -1128,7 +1195,8 @@ For each GREEN PR in that order, **sequentially** (never parallel):
    to `merged_paths`. Then verify the base branch CI before proceeding:
    First, obtain and record `new_base_sha`:
    `gh api repos/{owner}/{repo}/git/ref/heads/<base> --jq .object.sha`
-   Wait 5 s for CI to pick up the new base SHA, then check
+   Without `--wait-ci`, apply point 6 of **Nonblocking CI decisions** instead of
+   the wait below. Wait 5 s for CI to pick up the new base SHA, then check
    `gh api repos/{owner}/{repo}/commits/<new_base_sha>/check-runs` and
    `gh api repos/{owner}/{repo}/commits/<new_base_sha>/status --jq '{state, total_count}'`.
    On either read failure, stop the merge loop with the error text; do not merge
@@ -1498,6 +1566,7 @@ Follow-ups: gh#552 for #101 / not filed (advisory or nit only): #103
 | `Landed` | One line per merged PR, with its merge commit SHA7 |
 | `Needs you, <reason>` | One line per reason, listing PR numbers only. The reason is the SKIP reason without its per PR detail: no path, line count, SHA, check name or command text |
 | `Blocked, <reason>` | One line per Wave 0 step 4b reason (`CI failing on head`, `no checks on head`, `unchanged since review`), listing PR numbers only. Every PR dropped by the **Review memory** is on the one `unchanged since review` line, with no date, so the summary does not grow with the memory |
+| `Deferred, <reason>` | One line per **Nonblocking CI decisions** defer reason, listing PR numbers and the SHA7 waited on; the next run re-enters them |
 | `Blocked by review` | One line for the PRs blocked by this run's reviews (at most `<limit>` plus the aged PR), each with its top blocking finding cut to 60 characters |
 | `<R> not reached` | The count only, never the numbers |
 
